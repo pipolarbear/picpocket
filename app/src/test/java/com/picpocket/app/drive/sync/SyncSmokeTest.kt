@@ -8,7 +8,10 @@ import com.picpocket.app.util.MainCoroutineRule
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert
@@ -41,6 +44,7 @@ class SyncSmokeTest {
     private val syncSettings = mockk<SyncSettings>()
     private val context = mockk<android.content.Context>()
     private val syncMutex = mockk<SyncMutex>()
+    private val contentPolicy = mockk<com.picpocket.app.data.store.DocumentContentPolicyStore>()
 
     private lateinit var syncManager: SyncManager
 
@@ -49,6 +53,13 @@ class SyncSmokeTest {
         every { driveAuthManager.authState } returns MutableStateFlow(DriveAuthState.Connected)
         every { driveConnectivityChecker.isNetworkAvailable() } returns true
         every { syncSettings.syncEnabled } returns true
+        every { syncSettings.lastSyncedAt = any() } returns Unit
+        every { syncSettings.syncAttemptInProgress } returns false
+        every { syncSettings.syncInFlightDocId } returns null
+        every { syncSettings.syncInFlightAction } returns null
+        every { syncSettings.setSyncInFlight(any(), any()) } returns Unit
+        every { syncSettings.beginSyncAttempt() } returns Unit
+        every { syncSettings.finishSyncAttempt(any(), any()) } returns Unit
         every { localDriveIndex.getLocalDeviceId() } returns "device-1"
         every { localDriveIndex.getRootFolderId() } returns ""
         every { localDriveIndex.getRootTreeUri() } returns ""
@@ -69,6 +80,7 @@ class SyncSmokeTest {
         coEvery { syncMutex.acquire() } returns true
         coEvery { syncMutex.release() } returns Unit
         coEvery { syncMutex.heartbeat() } returns Unit
+        every { contentPolicy.policyFor(any()) } returns com.picpocket.app.data.model.LocalContentPolicy.AUTO
 
         syncManager = SyncManager(
             driveAuthManager,
@@ -86,6 +98,10 @@ class SyncSmokeTest {
             retryHandler,
             syncSettings,
             syncMutex,
+            mockk<LocalRetentionManager>(relaxed = true),
+            contentPolicy,
+            SyncProgressTracker(),
+            CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
             context,
         )
     }

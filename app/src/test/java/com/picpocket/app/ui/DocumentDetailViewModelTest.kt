@@ -4,11 +4,17 @@ import android.app.Application
 import android.content.Context
 import android.net.Uri
 import com.picpocket.app.data.FakeDocumentRepository
+import com.picpocket.app.data.model.LocalContentPolicy
 import com.picpocket.app.data.store.DocumentStore
 import com.picpocket.app.data.workflow.WorkflowActivity
 import com.picpocket.app.data.workflow.WorkflowActivityBus
 import com.picpocket.app.domain.storage.FakeFolderWriter
 import com.picpocket.app.domain.workflow.model.RunStatus
+import com.picpocket.app.drive.sync.DocumentUsageTracker
+import com.picpocket.app.drive.sync.SyncManager
+import io.mockk.coEvery
+import io.mockk.coVerify
+import io.mockk.every
 import io.mockk.mockk
 import com.picpocket.app.domain.ocr.FakeOcrEngine
 import com.picpocket.app.domain.ocr.OcrManager
@@ -47,6 +53,7 @@ class DocumentDetailViewModelTest {
     private lateinit var folderWriter: FakeFolderWriter
     private var documentId: String = ""
     private lateinit var scannerManager: ScannerManager
+    private lateinit var syncManager: SyncManager
 
     @Before
     fun setUp() = runTest(coroutineRule.dispatcher) {
@@ -55,8 +62,9 @@ class DocumentDetailViewModelTest {
         repo.addPage(documentId, "content://page1.jpg")
         repo.addPage(documentId, "content://page2.jpg")
         val app = RuntimeEnvironment.getApplication() as Application
-        val store = DocumentStore(app)
+        val store = DocumentStore(app, coroutineRule.dispatcher)
         scannerManager = mockk(relaxed = true)
+        syncManager = mockk(relaxed = true)
         activityBus = WorkflowActivityBus()
         folderWriter = FakeFolderWriter()
         viewModel = DocumentDetailViewModel(
@@ -67,7 +75,93 @@ class DocumentDetailViewModelTest {
             OcrManager(FakeOcrEngine(), store),
             scannerManager,
             folderWriter,
+            syncManager,
+            DocumentUsageTracker(),
             activityBus = activityBus,
+        )
+    }
+
+    @Test
+    fun `a cloud-only document downloads its content on open`() = runTest {
+        repo.setContentLocalForTest(documentId, false)
+        coEvery { syncManager.ensureContentLocal(documentId) } coAnswers {
+            repo.setContentLocalForTest(documentId, true)
+            Result.success(Unit)
+        }
+
+        viewModel.loadDocument(documentId)
+        coroutineRule.dispatcher.scheduler.advanceUntilIdle()
+
+        assertFalse(viewModel.uiState.value.contentLoading)
+        assertNull(viewModel.uiState.value.contentError)
+        coVerify(exactly = 1) { syncManager.ensureContentLocal(documentId) }
+        assertTrue(viewModel.uiState.value.document?.isContentLocal == true)
+    }
+
+    @Test
+    fun `keeping a document on device pins it and reports success`() = runTest {
+        coEvery { syncManager.ensureContentLocal(documentId) } returns Result.success(Unit)
+        viewModel.loadDocument(documentId)
+        coroutineRule.dispatcher.scheduler.advanceUntilIdle()
+
+        val message = async { viewModel.messages.first() }
+        viewModel.pinDocument()
+        coroutineRule.dispatcher.scheduler.advanceUntilIdle()
+
+        assertEquals("Kept on device", message.await())
+        assertEquals(
+            LocalContentPolicy.PINNED,
+            repo.observeDocument(documentId).first()?.contentPolicy,
+        )
+    }
+
+    @Test
+    fun `unpinning returns the document to automatic storage`() = runTest {
+        repo.setContentPolicy(documentId, LocalContentPolicy.PINNED)
+        viewModel.loadDocument(documentId)
+        coroutineRule.dispatcher.scheduler.advanceUntilIdle()
+
+        val message = async { viewModel.messages.first() }
+        viewModel.unpinDocument()
+        coroutineRule.dispatcher.scheduler.advanceUntilIdle()
+
+        assertEquals("No longer kept on device", message.await())
+        assertEquals(
+            LocalContentPolicy.AUTO,
+            repo.observeDocument(documentId).first()?.contentPolicy,
+        )
+    }
+
+    @Test
+    fun `removing a download without sync explains why and keeps the policy`() = runTest {
+        every { syncManager.isSyncConfigured() } returns false
+        viewModel.loadDocument(documentId)
+        coroutineRule.dispatcher.scheduler.advanceUntilIdle()
+
+        val message = async { viewModel.messages.first() }
+        viewModel.stashDocument()
+        coroutineRule.dispatcher.scheduler.advanceUntilIdle()
+
+        assertEquals("Set up sync before removing local copies", message.await())
+        assertEquals(
+            LocalContentPolicy.AUTO,
+            repo.observeDocument(documentId).first()?.contentPolicy,
+        )
+    }
+
+    @Test
+    fun `removing a download with sync sets the cloud-only policy`() = runTest {
+        every { syncManager.isSyncConfigured() } returns true
+        coEvery { syncManager.performSync() } returns Unit
+        viewModel.loadDocument(documentId)
+        coroutineRule.dispatcher.scheduler.advanceUntilIdle()
+
+        viewModel.stashDocument()
+        coroutineRule.dispatcher.scheduler.advanceUntilIdle()
+
+        assertEquals(
+            LocalContentPolicy.STASHED,
+            repo.observeDocument(documentId).first()?.contentPolicy,
         )
     }
 

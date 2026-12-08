@@ -23,7 +23,7 @@ class TestOrphan:
         generate_and_push(emu_a.adb, "test-orphan", pages=1)
         emu_a.open_app()
         emu_a.import_pdf("test-orphan.pdf")
-        time.sleep(3)
+        assert emu_a.wait_for_local_doc("test-orphan"), "test-orphan import did not finish"
         sync_with_false_mutex_retry(emu_a, watcher_a)
         assert_drive_verified(oracle, drive_finality=True)
 

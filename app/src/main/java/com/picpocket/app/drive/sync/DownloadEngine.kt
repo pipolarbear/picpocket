@@ -15,6 +15,7 @@ class DownloadEngine @Inject constructor(
     private val driveFileManager: DriveFileManager,
     private val documentStore: DocumentStore,
     private val localDriveIndex: LocalDriveIndex,
+    private val progressTracker: SyncProgressTracker,
 ) {
     companion object {
         private const val TAG = "DownloadEngine"
@@ -85,6 +86,14 @@ class DownloadEngine @Inject constructor(
         return driveFileManager.readFile(treeUri, docId, ".deleted", remoteCache)
     }
 
+    /** Updates the local metadata without downloading page files. */
+    suspend fun pullMetadataOnly(remote: RemoteDocument): Boolean {
+        val meta = remote.metadata ?: return false
+        return documentStore.writeMetadataAt(
+            remote.docId, meta, remote.version, remote.passphrase,
+        ).isSuccess
+    }
+
     suspend fun pullDocument(
         remote: RemoteDocument,
         remoteCache: Map<String, List<DocumentFile>>? = null,
@@ -92,14 +101,24 @@ class DownloadEngine @Inject constructor(
         val meta = remote.metadata ?: return false
         val treeUri = localDriveIndex.getRootTreeUri()
         if (treeUri.isBlank()) return false
+        val expectedSizes = meta.pages.associate { it.filename to it.fileSizeBytes }
 
-        for (filename in remote.fileNames) {
+        remote.fileNames.forEachIndexed { index, filename ->
             val data = driveFileManager.readFile(treeUri, remote.docId, filename, remoteCache)
             if (data != null) {
+                val expected = expectedSizes[filename]
+                if (expected != null && expected > 0 && data.size.toLong() != expected) {
+                    Tracing.w(
+                        Category.DRIVE_FILES, TAG,
+                        "pullDocument: page $filename size mismatch: expected=$expected actual=${data.size}",
+                    )
+                    return false
+                }
                 val pageFile = documentStore.pageFile(remote.docId, filename)
                 pageFile.parentFile?.mkdirs()
                 pageFile.writeBytes(data)
             }
+            progressTracker.page(index + 1, remote.fileNames.size)
         }
 
         val dir = documentStore.documentDir(remote.docId)

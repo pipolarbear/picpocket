@@ -5,6 +5,7 @@ import com.picpocket.app.data.store.MetadataNaming
 import com.picpocket.app.data.store.StoredDocument
 import com.picpocket.app.debug.Category
 import com.picpocket.app.debug.Tracing
+import com.picpocket.app.drive.EncryptionManager
 
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -17,6 +18,8 @@ class UploadEngine @Inject constructor(
     private val driveFileManager: DriveFileManager,
     private val documentStore: DocumentStore,
     private val localDriveIndex: LocalDriveIndex,
+    private val encryptionManager: EncryptionManager,
+    private val progressTracker: SyncProgressTracker,
 ) {
     private val json = Json { prettyPrint = true }
 
@@ -45,7 +48,8 @@ class UploadEngine @Inject constructor(
         val version = documentStore.metadataVersion(docId)
         val passphrase = localDriveIndex.passphraseCount
 
-        for (page in doc.pages.distinctBy { it.filename }) {
+        val pages = doc.pages.distinctBy { it.filename }
+        pages.forEachIndexed { index, page ->
             val pageFile = documentStore.pageFile(docId, page.filename)
             if (pageFile.exists()) {
                 val outcome = driveFileManager.writeFile(tree, docId, page.filename, pageFile.readBytes())
@@ -54,6 +58,7 @@ class UploadEngine @Inject constructor(
                     return false
                 }
             }
+            progressTracker.page(index + 1, pages.size)
         }
 
         val metadataBytes = json.encodeToString(doc).toByteArray(Charsets.UTF_8)
@@ -69,24 +74,47 @@ class UploadEngine @Inject constructor(
         return true
     }
 
-    suspend fun pushDocument(docId: String, remotePassphrase: Int): Boolean {
+    suspend fun pushDocument(
+        docId: String,
+        remotePassphrase: Int,
+        forceAllPages: Boolean = false,
+    ): Boolean {
         val tree = treeUri() ?: return false
         val doc = documentStore.readMetadata(docId).getOrNull() ?: return false
         if (!ensureFolder(docId)) return false
         val version = documentStore.metadataVersion(docId)
 
-        val remoteNames = driveFileManager.listFileNames(tree, docId).toSet()
-        val localNames = doc.pages.map { it.filename }.toSet()
+        // A file name is not proof that its contents completed: an interrupted
+        // upload can leave 0-byte or partial remote pages. Compare the remote
+        // length against the expected stored size and re-upload mismatches.
+        val remoteLengths = driveFileManager.listFileLengths(tree, docId)
+        val remoteNames = remoteLengths.keys
+        val pages = doc.pages.distinctBy { it.filename }
+        val localNames = pages.map { it.filename }.toSet()
 
-        for (filename in localNames - remoteNames) {
-            val pageFile = documentStore.pageFile(docId, filename)
+        val toUpload = if (forceAllPages) {
+            // Recovery path: the provider can claim an interrupted page is
+            // complete even when the server still has a short/0-byte file.
+            pages.filter { page -> documentStore.pageFile(docId, page.filename).exists() }
+        } else {
+            pages.filter { page ->
+                val pageFile = documentStore.pageFile(docId, page.filename)
+                if (!pageFile.exists()) return@filter false
+                val plainSize = if (page.fileSizeBytes > 0) page.fileSizeBytes else pageFile.length()
+                val expected = encryptionManager.uploadedSize(plainSize)
+                remoteLengths[page.filename] != expected
+            }
+        }
+        toUpload.forEachIndexed { index, page ->
+            val pageFile = documentStore.pageFile(docId, page.filename)
             if (pageFile.exists()) {
-                val outcome = driveFileManager.writeFile(tree, docId, filename, pageFile.readBytes())
+                val outcome = driveFileManager.writeFile(tree, docId, page.filename, pageFile.readBytes())
                 if (outcome !is WriteOutcome.Verified) {
-                    Tracing.w(Category.DRIVE_FILES, TAG, "pushDocument: page $filename failed: ${(outcome as? WriteOutcome.Failed)?.reason}")
+                    Tracing.w(Category.DRIVE_FILES, TAG, "pushDocument: page ${page.filename} failed: ${(outcome as? WriteOutcome.Failed)?.reason}")
                     return false
                 }
             }
+            progressTracker.page(index + 1, toUpload.size)
         }
 
         for (name in remoteNames - localNames) {
@@ -114,7 +142,8 @@ class UploadEngine @Inject constructor(
         val version = documentStore.metadataVersion(docId)
         val passphrase = localDriveIndex.passphraseCount
 
-        for (page in doc.pages) {
+        val pages = doc.pages.distinctBy { it.filename }
+        pages.forEachIndexed { index, page ->
             val pageFile = documentStore.pageFile(docId, page.filename)
             if (pageFile.exists()) {
                 val outcome = driveFileManager.writeFile(tree, docId, page.filename, pageFile.readBytes())
@@ -123,6 +152,7 @@ class UploadEngine @Inject constructor(
                     return false
                 }
             }
+            progressTracker.page(index + 1, pages.size)
         }
 
         val metadataBytes = json.encodeToString(doc).toByteArray(Charsets.UTF_8)

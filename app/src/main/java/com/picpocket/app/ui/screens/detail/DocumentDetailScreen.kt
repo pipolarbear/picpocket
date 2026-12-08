@@ -38,6 +38,8 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Cloud
+import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DragHandle
@@ -48,14 +50,17 @@ import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Merge
 import androidx.compose.ui.platform.testTag
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -76,11 +81,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import coil.compose.SubcomposeAsyncImage
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import com.picpocket.app.data.model.DocumentId
+import com.picpocket.app.data.model.LocalContentPolicy
 import com.picpocket.app.data.model.PageKind
 import androidx.compose.ui.graphics.asImageBitmap
 import com.picpocket.app.domain.export.PageSize
@@ -105,6 +112,8 @@ fun DocumentDetailScreen(
     val allTags by viewModel.allTags.collectAsState()
     val contextForExport = LocalContext.current
     val hasRedactions = state.pages.any { it.redactions.isNotEmpty() }
+    val contentLocal = state.document?.isContentLocal != false
+    val contentPolicy = state.document?.contentPolicy ?: LocalContentPolicy.AUTO
 
     val exportPdfLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/pdf"),
@@ -178,7 +187,10 @@ fun DocumentDetailScreen(
                             contentDescription = if (state.showInfoPane) "Collapse info" else "Expand info",
                         )
                     }
-                    IconButton(onClick = { viewModel.toggleEditMode() }, enabled = !state.isLoading) {
+                    IconButton(
+                        onClick = { viewModel.toggleEditMode() },
+                        enabled = !state.isLoading && contentLocal,
+                    ) {
                         Icon(
                             if (state.isEditMode) Icons.Default.Check else Icons.Default.Edit,
                             contentDescription = if (state.isEditMode) "Done editing" else "Edit",
@@ -192,8 +204,82 @@ fun DocumentDetailScreen(
                             expanded = state.showOverflowMenu,
                             onDismissRequest = { viewModel.hideOverflowMenu() },
                         ) {
+                            if (contentPolicy == LocalContentPolicy.PINNED) {
+                                DropdownMenuItem(
+                                    text = { Text("Stop keeping on device") },
+                                    onClick = {
+                                        viewModel.hideOverflowMenu()
+                                        viewModel.unpinDocument()
+                                    },
+                                    leadingIcon = {
+                                        Icon(Icons.Default.Star, contentDescription = null)
+                                    },
+                                )
+                            } else {
+                                DropdownMenuItem(
+                                    text = { Text("Keep on device") },
+                                    onClick = {
+                                        viewModel.hideOverflowMenu()
+                                        viewModel.pinDocument()
+                                    },
+                                    leadingIcon = {
+                                        Icon(Icons.Default.Star, contentDescription = null)
+                                    },
+                                )
+                            }
+                            if (!contentLocal) {
+                                DropdownMenuItem(
+                                    text = { Text("Download now") },
+                                    onClick = {
+                                        viewModel.hideOverflowMenu()
+                                        viewModel.downloadNow()
+                                    },
+                                    leadingIcon = {
+                                        Icon(Icons.Default.Cloud, contentDescription = null)
+                                    },
+                                )
+                            }
+                            if (contentPolicy == LocalContentPolicy.STASHED) {
+                                DropdownMenuItem(
+                                    text = { Text("Use automatic storage") },
+                                    onClick = {
+                                        viewModel.hideOverflowMenu()
+                                        viewModel.removeStash()
+                                    },
+                                    leadingIcon = {
+                                        Icon(Icons.Default.CloudOff, contentDescription = null)
+                                    },
+                                )
+                            } else if (contentLocal) {
+                                val canStash = state.syncConfigured && !state.syncExcluded
+                                DropdownMenuItem(
+                                    text = {
+                                        Column {
+                                            Text("Remove from this device")
+                                            if (!canStash) {
+                                                Text(
+                                                    if (!state.syncConfigured) "Set up sync first"
+                                                    else "Excluded from sync",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
+                                            }
+                                        }
+                                    },
+                                    enabled = canStash,
+                                    onClick = {
+                                        viewModel.hideOverflowMenu()
+                                        viewModel.stashDocument()
+                                    },
+                                    leadingIcon = {
+                                        Icon(Icons.Default.CloudOff, contentDescription = null)
+                                    },
+                                )
+                            }
+                            HorizontalDivider()
                             DropdownMenuItem(
                                 text = { Text("Export as PDF") },
+                                enabled = contentLocal,
                                 onClick = {
                                     viewModel.hideOverflowMenu()
                                     viewModel.showExportDialog()
@@ -204,7 +290,7 @@ fun DocumentDetailScreen(
                             )
                             DropdownMenuItem(
                                 text = { Text("Export redacted PDF") },
-                                enabled = hasRedactions,
+                                enabled = contentLocal && hasRedactions,
                                 onClick = {
                                     viewModel.hideOverflowMenu()
                                     viewModel.showExportDialog(redact = true)
@@ -225,6 +311,7 @@ fun DocumentDetailScreen(
                             )
                             DropdownMenuItem(
                                 text = { Text("Share") },
+                                enabled = contentLocal,
                                 onClick = {
                                     viewModel.hideOverflowMenu()
                                     viewModel.showShareSheet()
@@ -235,6 +322,7 @@ fun DocumentDetailScreen(
                             )
                             DropdownMenuItem(
                                 text = { Text("Mark areas to hide") },
+                                enabled = contentLocal,
                                 onClick = {
                                     viewModel.hideOverflowMenu()
                                     onOpenRedact(documentId, 0)
@@ -245,7 +333,7 @@ fun DocumentDetailScreen(
                             )
                             DropdownMenuItem(
                                 text = { Text("Collate pages") },
-                                enabled = state.pages.size >= 2,
+                                enabled = contentLocal && state.pages.size >= 2,
                                 onClick = {
                                     viewModel.hideOverflowMenu()
                                     viewModel.showCollateDialog()
@@ -270,7 +358,7 @@ fun DocumentDetailScreen(
             )
         },
         floatingActionButton = {
-            if (!state.isEditMode) {
+            if (!state.isEditMode && state.document?.isContentLocal != false) {
                 FloatingActionButton(onClick = { onAddPage(documentId) }) {
                     Icon(Icons.Default.Add, contentDescription = "Add page")
                 }
@@ -289,6 +377,15 @@ fun DocumentDetailScreen(
                     .padding(16.dp),
             ) {
                 state.document?.let { doc ->
+                    if (contentPolicy == LocalContentPolicy.PINNED ||
+                        contentPolicy == LocalContentPolicy.STASHED ||
+                        !contentLocal
+                    ) {
+                        StorageStatusChip(
+                            pinned = contentPolicy == LocalContentPolicy.PINNED && contentLocal,
+                        )
+                        Spacer(Modifier.height(12.dp))
+                    }
                     if (state.showInfoPane) {
                     Card(modifier = Modifier.fillMaxWidth()) {
                         Column(modifier = Modifier.padding(16.dp)) {
@@ -325,6 +422,19 @@ fun DocumentDetailScreen(
                                         MaterialTheme.colorScheme.onSurface
                                     else
                                         MaterialTheme.colorScheme.tertiary,
+                                )
+                                Text(
+                                    when {
+                                        !contentLocal ->
+                                            "Storage: Cloud only — not downloaded"
+                                        contentPolicy == LocalContentPolicy.PINNED ->
+                                            "Storage: Pinned — kept on this device"
+                                        contentPolicy == LocalContentPolicy.STASHED ->
+                                            "Storage: Cloud only — downloads when opened"
+                                        else ->
+                                            "Storage: On this device — automatic retention may remove it"
+                                    },
+                                    style = MaterialTheme.typography.bodyMedium,
                                 )
                                 if (state.documentTags.isNotEmpty()) {
                                     Spacer(Modifier.height(8.dp))
@@ -396,6 +506,18 @@ fun DocumentDetailScreen(
                     }
                 }
 
+                if (state.document?.isContentLocal == false ||
+                    state.contentLoading || state.contentError != null
+                ) {
+                    Spacer(Modifier.height(16.dp))
+                    CloudContentCard(
+                        loading = state.contentLoading,
+                        error = state.contentError,
+                        onDownload = { viewModel.retryContentDownload() },
+                    )
+                }
+
+                if (state.document?.isContentLocal != false) {
                 Spacer(Modifier.height(16.dp))
                 Text("Pages", style = MaterialTheme.typography.titleMedium)
                 Spacer(Modifier.height(8.dp))
@@ -440,6 +562,7 @@ fun DocumentDetailScreen(
                                 )
                             }
                         }
+                }
                 }
             }
         }
@@ -675,6 +798,56 @@ fun DocumentDetailScreen(
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
+private fun CloudContentCard(
+    loading: Boolean,
+    error: String?,
+    onDownload: () -> Unit,
+) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    Icons.Default.Cloud,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    if (loading) "Downloading from Drive…" else "Content is on the cloud",
+                    style = MaterialTheme.typography.titleSmall,
+                )
+            }
+            Spacer(Modifier.height(4.dp))
+            Text(
+                if (loading) {
+                    "Fetching the latest version for this device."
+                } else {
+                    "The page files are not on this device. Download the latest version " +
+                        "to view or edit them."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (error != null) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    error,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            if (loading) {
+                CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
+            } else {
+                Button(onClick = onDownload) { Text("Download now") }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
 private fun PageThumbnail(
     imageUri: String,
     pageNumber: Int,
@@ -837,6 +1010,40 @@ private fun PageThumbnail(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun StorageStatusChip(pinned: Boolean) {
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(50))
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(20.dp)
+                .background(
+                    color = if (pinned) Color.Black.copy(alpha = 0.55f)
+                    else MaterialTheme.colorScheme.primary,
+                    shape = CircleShape,
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = if (pinned) Icons.Default.Star else Icons.Default.Cloud,
+                contentDescription = null,
+                tint = if (pinned) Color(0xFFFFC107) else MaterialTheme.colorScheme.onPrimary,
+                modifier = Modifier.size(12.dp),
+            )
+        }
+        Spacer(Modifier.width(8.dp))
+        Text(
+            if (pinned) "Pinned" else "Cloud only",
+            style = MaterialTheme.typography.labelLarge,
+        )
     }
 }
 

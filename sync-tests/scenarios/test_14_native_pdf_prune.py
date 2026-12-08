@@ -57,7 +57,7 @@ class TestNativePdfPrune:
         not readable via run-as on API 34.
         """
         emu.adb.shell(f"am force-stop {APP_PACKAGE}")
-        time.sleep(1)
+        assert emu.wait_for_process_exit(), "App did not stop before staging the edit"
         new_meta = f"metadata.{new_version}.{passphrase}.json"
 
         # New metadata.
@@ -102,7 +102,9 @@ class TestNativePdfPrune:
         generate_and_push(emu_a.adb, "test-native-prune", pages=2)
         emu_a.open_app()
         emu_a.import_pdf("test-native-prune.pdf")
-        time.sleep(3)
+        assert emu_a.wait_for_local_doc("test-native-prune"), (
+            "test-native-prune import did not finish"
+        )
         sync_with_false_mutex_retry(emu_a, watcher_a)
 
         doc_prefix = oracle.wait_for_doc_folder()

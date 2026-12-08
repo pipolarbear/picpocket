@@ -19,7 +19,7 @@ class TestHappyPath:
         generate_and_push(emu_a.adb, "test-3page", pages=3)
         emu_a.open_app()
         emu_a.import_pdf("test-3page.pdf")
-        time.sleep(3)
+        assert emu_a.wait_for_local_doc("test-3page"), "test-3page import did not finish"
 
         sync_with_false_mutex_retry(emu_a, watcher_a)
 
@@ -43,11 +43,11 @@ class TestHappyPath:
         generate_and_push(emu_a.adb, "test-batch-3", pages=3)
         emu_a.open_app()
         emu_a.import_pdf("test-batch-1.pdf")
-        time.sleep(1)
+        assert emu_a.wait_for_local_doc("test-batch-1"), "test-batch-1 import did not finish"
         emu_a.import_pdf("test-batch-2.pdf")
-        time.sleep(1)
+        assert emu_a.wait_for_local_doc("test-batch-2"), "test-batch-2 import did not finish"
         emu_a.import_pdf("test-batch-3.pdf")
-        time.sleep(3)
+        assert emu_a.wait_for_local_doc("test-batch-3"), "test-batch-3 import did not finish"
 
         sync_with_false_mutex_retry(emu_a, watcher_a)
 
@@ -67,7 +67,7 @@ class TestHappyPath:
         generate_and_push(emu_a.adb, "test-3page", pages=3)
         emu_a.open_app()
         emu_a.import_pdf("test-3page.pdf")
-        time.sleep(3)
+        assert emu_a.wait_for_local_doc("test-3page"), "test-3page import did not finish"
         sync_with_false_mutex_retry(emu_a, watcher_a)
 
         doc_prefix = oracle.wait_for_doc_folder()

@@ -22,6 +22,55 @@ logger = logging.getLogger(__name__)
 _LOCK_OR_COMPLETE = re.compile(
     r"(?:performSync:\s*complete|mutex locked by another device)"
 )
+# "gating" is logged only after the lock was acquired; the lock-abort line is
+# its early terminal alternative when a stale lock from the previous sync is
+# still visible through the laggy Nextcloud bridge.
+_GATING_OR_LOCK = re.compile(
+    r"(?:performSync:\s*gating|mutex locked by another device)"
+)
+
+
+def _wait_for_gating(emu, watcher, attempts: int = 3, timeout: float = 60.0,
+                     settle: float = 12.0) -> None:
+    """Trigger [emu] and wait until its sync holds the lock.
+
+    Firing A's broadcast can lose a stale lock left visible by the previous
+    sync (the same transient false-mutex the retry helper handles elsewhere).
+    Settle and re-trigger instead of failing the pair, so the intended
+    A-first ordering is still what gets measured.
+    """
+    for attempt in range(1, attempts + 1):
+        watcher.device.logcat_clear()
+        emu.trigger_sync()
+        try:
+            line = watcher.wait_for_pattern(_GATING_OR_LOCK, timeout=timeout)
+        except TimeoutError as exc:
+            if attempt >= attempts:
+                raise AssertionError(
+                    f"{emu.serial} never started a sync after "
+                    f"{attempts} attempts: {exc}"
+                ) from exc
+            logger.warning(
+                "%s did not start a sync (attempt %d/%d); settling %.0fs "
+                "and re-triggering",
+                emu.serial, attempt, attempts, settle,
+            )
+            time.sleep(settle)
+            continue
+        if SYNC_GATING.search(line):
+            logger.info("%s holds the sync lock: %s", emu.serial, line)
+            return
+        if attempt >= attempts:
+            raise AssertionError(
+                f"{emu.serial} never acquired the sync lock after "
+                f"{attempts} attempts; last line: {line}"
+            )
+        logger.warning(
+            "%s lost the sync lock to a stale lock (attempt %d/%d); "
+            "settling %.0fs and re-triggering",
+            emu.serial, attempt, attempts, settle,
+        )
+        time.sleep(settle)
 
 
 class TestContention:
@@ -45,17 +94,21 @@ class TestContention:
         generate_and_push(emu_a.adb, "test-contention", pages=1)
         emu_a.open_app()
         emu_a.import_pdf("test-contention.pdf")
-        time.sleep(3)
+        assert emu_a.wait_for_local_doc("test-contention"), "test-contention import did not finish"
         sync_with_false_mutex_retry(emu_a, watcher_a)
         assert_drive_verified(oracle, drive_finality=True)
 
         emu_b.ensure_drive_configured()
 
-        # ensure_drive_configured leaves B's auto-sync in flight (it started
-        # ~14s after folder selection in the failing run, mid-pair, inverting
-        # the intended A-first order). Wait it out so the contention pair
-        # starts from a quiet state and A's trigger really is first.
-        sync_with_false_mutex_retry(emu_b, watcher_b, trigger=False, timeout=150.0)
+        # ensure_drive_configured already waits for the auto-sync it starts.
+        # Only wait if that sync is still in flight: starting another one here
+        # leaves a fresh lock right before the contention pair (and costs a
+        # 150s timeout when the auto-sync had already finished).
+        if watcher_b.had_sync_in_progress():
+            logger.info("Waiting for B's in-flight auto-sync before contention")
+            sync_with_false_mutex_retry(emu_b, watcher_b, trigger=False, timeout=150.0)
+        else:
+            logger.info("B is idle before contention")
 
         locked_observed = False
         for attempt in range(2):
@@ -65,7 +118,9 @@ class TestContention:
             )
             emu_a.open_app()
             emu_a.import_pdf(f"test-contention-big-{attempt}.pdf")
-            time.sleep(3)
+            assert emu_a.wait_for_local_doc(f"test-contention-big-{attempt}"), (
+                f"test-contention-big-{attempt} import did not finish"
+            )
 
             # Fire both syncs back-to-back: A acquires the lock, B hits it.
             # Clear both SyncManager buffers first so the completed-vs-locked
@@ -73,17 +128,15 @@ class TestContention:
             # lines from earlier syncs (the watchers scan the whole buffer).
             watcher_a.device.logcat_clear()
             watcher_b.device.logcat_clear()
-            emu_a.trigger_sync()
-            assert watcher_a.had_sync_in_progress(), (
-                "A's big-upload sync never started"
-            )
             # Wait until A has acquired the mutex and is past gating BEFORE
             # firing B. Firing both back-to-back makes the settle race favor
             # whichever client writes the lock last (usually B, the later
             # starter), so A was the one refused and the test watched the wrong
             # device. The "gating" line is logged only after acquire succeeds,
-            # so it proves A holds the lock.
-            watcher_a.wait_for_pattern(SYNC_GATING, timeout=60.0)
+            # so it proves A holds the lock. A stale lock from the previous
+            # sync can refuse the first trigger; _wait_for_gating settles and
+            # re-triggers rather than turning that into a test failure.
+            _wait_for_gating(emu_a, watcher_a)
             emu_b.trigger_sync()
 
             # A must complete its (long) upload — allow the same spurious

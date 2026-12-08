@@ -20,6 +20,9 @@ import com.picpocket.app.domain.export.PageSize
 import com.picpocket.app.domain.export.PdfGenerator
 import com.picpocket.app.domain.render.PageThumbCache
 import com.picpocket.app.domain.storage.FolderWriter
+import com.picpocket.app.drive.SyncState
+import com.picpocket.app.drive.sync.SyncManager
+import com.picpocket.app.drive.sync.SyncProgress
 import com.picpocket.app.ui.components.MatchMode
 import com.picpocket.app.util.ZipUtil
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -87,6 +90,9 @@ data class HomeUiState(
     val deferredCount: Int = 0,
     /** A document is being written into a picked SAF folder. */
     val savingToShareTarget: Boolean = false,
+    /** App-scoped sync status shown in the Home top bar. */
+    val syncState: SyncState = SyncState.Idle,
+    val syncProgress: SyncProgress? = null,
 )
 
 @HiltViewModel
@@ -98,6 +104,7 @@ class HomeViewModel @Inject constructor(
     private val folderWriter: FolderWriter,
     private val pageThumbCache: PageThumbCache,
     @SearchablePdf private val pdfGenerator: PdfGenerator,
+    private val syncManager: SyncManager,
 ) : AndroidViewModel(application) {
 
     private val _uiState = MutableStateFlow(HomeUiState())
@@ -119,6 +126,7 @@ class HomeViewModel @Inject constructor(
 
     /** First-page thumbnail for the document list, cached by document revision. */
     suspend fun thumbnail(document: Document): Bitmap? {
+        if (!document.isContentLocal) return null
         val key = "${document.id}:${document.updatedAt}"
         thumbnails.get(key)?.let { return it }
         val page = repository.getPages(document.id).getOrNull()
@@ -152,6 +160,14 @@ class HomeViewModel @Inject constructor(
     )
 
     init {
+        viewModelScope.launch {
+            combine(syncManager.syncState, syncManager.syncProgress) { state, progress ->
+                state to progress
+            }.collect { (state, progress) ->
+                _uiState.update { it.copy(syncState = state, syncProgress = progress) }
+            }
+        }
+
         viewModelScope.launch {
             workflowRepository.observeDeferredCount().collect { count ->
                 _uiState.update { it.copy(deferredCount = count) }
@@ -471,6 +487,10 @@ class HomeViewModel @Inject constructor(
         _uiState.update { it.copy(filterMatchMode = mode) }
     }
 
+    fun retrySync() {
+        syncManager.startSync()
+    }
+
     fun importPdf(uri: Uri) {
         _uiState.update { it.copy(showImportProgress = true, importErrorMessage = null) }
         viewModelScope.launch {
@@ -536,6 +556,15 @@ class HomeViewModel @Inject constructor(
         viewModelScope.launch {
             val doc = repository.getDocument(docId).getOrNull()
             if (doc != null) {
+                repository.markDocumentAccessed(docId)
+                if (!doc.isContentLocal) {
+                    syncManager.ensureContentLocal(docId).onFailure {
+                        _importEvents.tryEmit(
+                            ImportEvent.ShowError("Could not download ${doc.name}: ${it.message}"),
+                        )
+                        return@launch
+                    }
+                }
                 val pages = repository.getPages(docId).getOrNull() ?: emptyList()
                 if (pages.isNotEmpty()) {
                     pdfGenerator.generate(
@@ -634,6 +663,15 @@ class HomeViewModel @Inject constructor(
     }
 
     private suspend fun generateTempPdf(context: Context, doc: Document, redact: Boolean = false): Uri? {
+        repository.markDocumentAccessed(doc.id)
+        if (!doc.isContentLocal) {
+            syncManager.ensureContentLocal(doc.id).onFailure {
+                _importEvents.tryEmit(
+                    ImportEvent.ShowError("Could not download ${doc.name}: ${it.message}"),
+                )
+                return null
+            }
+        }
         val pages = repository.getPages(doc.id).getOrNull() ?: return null
         val tempDir = File(context.cacheDir, "exports")
         tempDir.mkdirs()

@@ -32,7 +32,12 @@ class TestInterruptedSync:
         generate_image_and_push(emu_a.adb, "test-interrupt", pages=100)
         emu_a.open_app()
         emu_a.import_pdf("test-interrupt.pdf")
-        time.sleep(3)
+        # Wait for all 100 pages, not just the document record: the importer
+        # writes pages one at a time, and a force-stop is only meant to
+        # interrupt the upload below, not the still-running import.
+        assert emu_a.wait_for_local_doc(
+            "test-interrupt", timeout=180.0, expected_pages=100,
+        ), "test-interrupt import did not finish (100 pages)"
 
         # Start the upload, then kill the app while pages are still
         # streaming. Mid-upload = App is syncing and Drive has the doc
@@ -64,7 +69,7 @@ class TestInterruptedSync:
         assert server_mid, "Drive never reached mid-upload (some photos on Drive, not yet 101) before kill"
         logger.info("Killing app mid-upload (sync running, not complete)")
         emu_a.adb.shell(f"am force-stop {APP_PACKAGE}")
-        time.sleep(2)
+        assert emu_a.wait_for_process_exit(), "App did not stop after force-stop"
 
         # Reopen and re-sync: the interrupted doc must upload to completion.
         # The app's own retry backoff (RetryHandler, exponential up to an hour)
@@ -73,23 +78,29 @@ class TestInterruptedSync:
         emu_a.open_app()
         sync_with_false_mutex_retry(emu_a, watcher_a, timeout=600.0)
 
-        # The interrupted upload may have left 0-byte files on Drive
-        # (the app's nextSyncRegistryFromDrive openInputStream fails
-        # on "exists but could not be read" files). Delete them and
-        # re-sync so the pages are fully uploaded.
+        # The app must repair its own partial pages (0-byte or short files);
+        # the interrupted-upload recovery now compares remote lengths and
+        # re-uploads mismatches. Only the Nextcloud client's orphaned upload
+        # temp (<sha256>.ocTransferId<id>.part) is outside the app's SAF view,
+        # so remove that and re-sync when it is present.
         if doc_for_mid:
             for _ in range(3):
                 doc = oracle.wait_for_doc_folder(timeout=10)
                 if not doc:
                     break
                 files = oracle.list_folder_with_lengths(f"/PicPocketTest/{doc}")
-                zeros = [name for name, size in files.items() if size is None or size == 0]
-                if not zeros:
+                residue = [
+                    name for name in files
+                    if ".ocTransferId" in name or name.endswith(".part")
+                ]
+                if not residue:
                     break
-                for child in zeros:
+                for child in residue:
                     oracle._delete_entry(child, base_path=f"/PicPocketTest/{doc}")
-                logger.info("Deleted %d zero-byte file(s), re-triggering recovery sync",
-                            len(zeros))
+                logger.info(
+                    "Deleted %d provider upload temp file(s), re-triggering recovery sync",
+                    len(residue),
+                )
                 emu_a.trigger_sync()
                 sync_with_false_mutex_retry(emu_a, watcher_a, timeout=600.0)
 

@@ -41,7 +41,9 @@ class DownloadEngineTest {
 
     @Before
     fun setUp() {
-        engine = DownloadEngine(driveFileManager, documentStore, localDriveIndex)
+        engine = DownloadEngine(
+            driveFileManager, documentStore, localDriveIndex, SyncProgressTracker(),
+        )
     }
 
     @Test

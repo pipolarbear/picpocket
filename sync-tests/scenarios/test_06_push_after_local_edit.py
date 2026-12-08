@@ -54,7 +54,7 @@ class TestPushAfterLocalEdit:
         generate_image_and_push(emu_a.adb, "test-push", pages=2)
         emu_a.open_app()
         emu_a.import_pdf("test-push.pdf")
-        time.sleep(3)
+        assert emu_a.wait_for_local_doc("test-push"), "test-push import did not finish"
         sync_with_false_mutex_retry(emu_a, watcher_a)
 
         doc_prefix = oracle.wait_for_doc_folder()
@@ -84,7 +84,7 @@ class TestPushAfterLocalEdit:
         # stage in /data/local/tmp (shell-writable, app-readable via run-as)
         # and copy with cat, matching conftest's tracing pattern.
         emu_a.adb.shell(f"am force-stop {APP_PACKAGE}")
-        time.sleep(1)
+        assert emu_a.wait_for_process_exit(), "App did not stop before editing"
         staged_page = "/data/local/tmp/picpocket_new_page.jpg"
         staged_meta = "/data/local/tmp/picpocket_new_meta.json"
         with tempfile.NamedTemporaryFile(suffix=".jpg") as page_tmp:

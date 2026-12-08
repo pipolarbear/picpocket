@@ -125,6 +125,40 @@ class DriveFileManager @Inject constructor(
         names
     }
 
+    /**
+     * Remote child names mapped to their provider-reported lengths. A length of
+     * -1 means the provider could not report one. Used to repair interrupted
+     * uploads: a name that already exists is not proof that its contents are
+     * complete.
+     */
+    suspend fun listFileLengths(
+        treeUri: String, docId: String,
+        remoteCache: Map<String, List<DocumentFile>>? = null,
+    ): Map<String, Long> = withContext(Dispatchers.IO) {
+        val cached = remoteCache?.get(docId)
+        val rawFiles = if (cached != null && cached.isNotEmpty()) {
+            cached.filter { !it.isDirectory }
+        } else {
+            val root = DocumentFile.fromTreeUri(context, Uri.parse(treeUri))
+            if (root == null) {
+                Tracing.w(Category.DRIVE_FILES, TAG, "listFileLengths: root null for $docId")
+                return@withContext emptyMap()
+            }
+            val folder = root.findFile(docId)
+            if (folder == null) {
+                Tracing.w(Category.DRIVE_FILES, TAG, "listFileLengths: folder not found for $docId")
+                return@withContext emptyMap()
+            }
+            try {
+                context.contentResolver.refresh(folder.uri, null, null)
+            } catch (_: Throwable) { }
+            folder.listFiles().filter { !it.isDirectory }
+        }
+        rawFiles
+            .mapNotNull { file -> file.name?.let { name -> name to file.length() } }
+            .toMap()
+    }
+
     suspend fun readFile(
         treeUri: String, docId: String, fileName: String,
         remoteCache: Map<String, List<DocumentFile>>? = null,

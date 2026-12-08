@@ -3,16 +3,19 @@ import logging
 import os
 import re
 import time
+import xml.etree.ElementTree as ET
 from typing import Optional
 
 import uiautomator2 as u2
 
 from .adb import AdbDevice
-from .tracing import SyncWatcher
+from .tracing import NetworkUnavailableError, SyncWatcher
 
 logger = logging.getLogger(__name__)
 
 APP_PACKAGE = "com.picpocket.app"
+
+_BOUNDS_RE = re.compile(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
 
 
 def worker_root_folder() -> str:
@@ -38,11 +41,10 @@ class UiDevice:
         if current.get("package") == APP_PACKAGE:
             # Already foreground — skip the stop/start churn (saves ~3-5s per
             # call; open_app is invoked many times per test).
-            time.sleep(1)
             self._go_home(timeout=10.0)
             return
         self.d.app_stop(APP_PACKAGE)
-        time.sleep(1)
+        self.wait_for_process_exit()
         self.d.app_start(APP_PACKAGE)
         deadline = time.time() + 15.0
         while time.time() < deadline:
@@ -50,13 +52,11 @@ class UiDevice:
             if current.get("package") == APP_PACKAGE:
                 break
             time.sleep(1)
-        time.sleep(3)
         self._go_home(timeout=15.0)
         current = self.d.app_current()
         if current.get("package") != APP_PACKAGE:
             logger.error("App not in foreground after open_app (current=%s) on %s", current, self.serial)
             self.d.app_start(APP_PACKAGE)
-            time.sleep(3)
             self._go_home(timeout=10.0)
         else:
             logger.info("App opened on %s", self.serial)
@@ -64,25 +64,18 @@ class UiDevice:
     def open_settings(self, timeout: float = 20.0):
         deadline = time.time() + timeout
         while time.time() < deadline:
-            try:
-                self.d(description="Settings").click(timeout=5)
-            except Exception:  # noqa: BLE001 - selector retry
-                self._go_home(timeout=8.0)
-                time.sleep(1)
-                continue
-            if self.d(text="Settings").wait(timeout=10.0):
-                logger.debug("Settings opened on %s", self.serial)
-                return True
+            if self.tap_text_by_bounds("Settings", timeout=5.0):
+                if self.hierarchy_contains("Settings", timeout=0.2, kind="text", exact=True):
+                    logger.debug("Settings opened on %s", self.serial)
+                    return True
             self._go_home(timeout=8.0)
-            time.sleep(1)
         # The Settings icon lives on the app's home screen. Get back there and
         # try once more. Use _go_home (not open_app): it only relaunches if the
         # app is genuinely not running, so a transient in-memory SyncState
         # error (e.g. "Wrong passphrase") set by a gating sync survives.
         self._go_home(timeout=15.0)
-        if self.d(description="Settings").exists:
-            self.d(description="Settings").click(timeout=5)
-            if self.d(text="Settings").wait(timeout=10.0):
+        if self.tap_text_by_bounds("Settings", timeout=5.0):
+            if self.hierarchy_contains("Settings", timeout=0.5, kind="text", exact=True):
                 logger.debug("Settings opened after returning home on %s", self.serial)
                 return True
         logger.error("Settings screen did not open on %s", self.serial)
@@ -99,6 +92,80 @@ class UiDevice:
 
     def _adb_tap_desc(self, description: str, timeout: float = 10.0) -> bool:
         return self._adb_tap_selector("description", description, timeout)
+
+    def tap_text_by_bounds(self, text: str, timeout: float = 10.0) -> bool:
+        """Tap a visible, enabled node by reading the hierarchy dump directly.
+
+        uiautomator's text/description selectors can miss Compose nodes that
+        are present in the latest accessibility tree. Reading the dump and
+        tapping the node's bounds avoids that selector race.
+        """
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                root = ET.fromstring(self.d.dump_hierarchy())
+                width, height = self.d.window_size()
+            except Exception:  # noqa: BLE001 - snapshot may be transient
+                time.sleep(0.5)
+                continue
+            for node in root.iter("node"):
+                if text not in (node.get("text"), node.get("content-desc")):
+                    continue
+                if node.get("visible-to-user") != "true" or node.get("enabled") != "true":
+                    continue
+                match = _BOUNDS_RE.match(node.get("bounds") or "")
+                if not match:
+                    continue
+                x1, y1, x2, y2 = map(int, match.groups())
+                if x2 <= x1 or y2 <= y1:
+                    continue
+                cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+                if not (0 <= cx < width and 0 <= cy < height):
+                    continue
+                self.adb.shell(f"input tap {cx} {cy}")
+                time.sleep(0.5)
+                return True
+            time.sleep(0.5)
+        return False
+
+    def hierarchy_contains(self, text: str, timeout: float = 10.0, kind: str = "text",
+                           exact: bool = False) -> bool:
+        """Wait for a text or content-description node in the hierarchy dump.
+
+        Selectors can miss Compose nodes that are present in the latest
+        accessibility tree; the dump is the source of truth. Set exact=True
+        when a substring would match a different screen (e.g. the folder
+        "PicPocketTest" on the Sync screen matches a substring "PicPocket").
+        """
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                root = ET.fromstring(self.d.dump_hierarchy())
+            except Exception:  # noqa: BLE001 - snapshot may be transient
+                time.sleep(0.5)
+                continue
+            for node in root.iter("node"):
+                value = node.get("text") if kind == "text" else node.get("content-desc")
+                if value and ((value == text) if exact else (text in value)):
+                    return True
+            time.sleep(0.5)
+        return False
+
+    def hierarchy_text_starting_with(self, prefix: str, timeout: float = 10.0) -> Optional[str]:
+        """Return the first text node starting with [prefix], or None."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                root = ET.fromstring(self.d.dump_hierarchy())
+            except Exception:  # noqa: BLE001 - snapshot may be transient
+                time.sleep(0.5)
+                continue
+            for node in root.iter("node"):
+                value = node.get("text") or ""
+                if value.startswith(prefix):
+                    return value
+            time.sleep(0.5)
+        return None
 
     def _adb_tap_selector(self, key: str, value: str, timeout: float = 10.0) -> bool:
         deadline = time.time() + timeout
@@ -165,26 +232,22 @@ class UiDevice:
                     continue
                 break
         logger.warning("Broadcast did not start a sync on %s; falling back to UI", self.serial)
-        self._go_home(timeout=15.0)
-        if not self.open_settings():
-            logger.warning("Settings not reachable on %s", self.serial)
-        if not self._adb_tap("Sync", timeout=3.0):
-            logger.warning("Sync button not found on %s", self.serial)
-        time.sleep(1)
-        sync_toggle = self.d(description="Toggle sync")
-        if sync_toggle.wait(timeout=3.0):
-            hint = self.d(text="Enable sync to start syncing")
-            if hint.exists:
-                sync_toggle.click()
-                time.sleep(2)
-                if not hint.exists:
-                    logger.info("Sync toggled ON on %s", self.serial)
-                else:
-                    logger.warning("Sync toggle click did not dismiss hint on %s", self.serial)
-        ok = self._adb_tap("Sync Now", timeout=5.0)
-        if ok:
-            time.sleep(2)
-            logger.info("Sync Now tapped (adb) on %s", self.serial)
+        if not self.open_sync_screen():
+            logger.warning("Sync screen not reachable on %s", self.serial)
+            return False
+        if self.hierarchy_contains("Enable sync to start syncing", timeout=0.5, kind="text"):
+            if self.tap_text_by_bounds("Toggle sync", timeout=3.0):
+                deadline = time.time() + 5.0
+                while (time.time() < deadline
+                       and self.hierarchy_contains("Enable sync to start syncing",
+                                                   timeout=0.2, kind="text")):
+                    time.sleep(0.5)
+        if self._adb_tap("Sync Now", timeout=5.0):
+            try:
+                SyncWatcher(self.adb).wait_for_start(timeout=10.0)
+                logger.info("Sync Now tapped (adb) on %s", self.serial)
+            except TimeoutError:
+                logger.warning("Sync Now tapped but no sync start on %s", self.serial)
         else:
             logger.warning("Sync Now button not found on %s", self.serial)
         return False
@@ -194,47 +257,109 @@ class UiDevice:
         # import left it backgrounded); otherwise the Import button lookup
         # silently no-ops and the doc never lands.
         self.open_app()
-        import_btn = self.d(description="Import PDF")
-        if not import_btn.wait(timeout=5.0):
+        if not self.tap_text_by_bounds("Import PDF", timeout=10.0):
             logger.warning(
-                "Import PDF button not found on %s (current=%s); relaunching",
+                "Import PDF button not found on %s (current=%s); returning home",
                 self.serial, self.d.app_current(),
             )
-            self.open_app()
-            import_btn = self.d(description="Import PDF")
-        if import_btn.wait(timeout=5.0):
-            import_btn.click()
-            # Wait for the SAF picker to come up instead of sleeping a fixed 3s
-            # (fast when the picker is warm, and no worse when it is cold).
-            if not self.d(description="Show roots").wait(timeout=10.0):
-                logger.info("SAF picker did not surface 'Show roots' (may already be open)")
-            self._navigate_saf(pdf_name, timeout)
-            logger.info("PDF '%s' imported on %s", pdf_name, self.serial)
-        else:
-            logger.warning("Import PDF button not found on %s (current=%s)", self.serial, self.d.app_current())
+            self._go_home(timeout=5.0)
+            if not self.tap_text_by_bounds("Import PDF", timeout=5.0):
+                logger.warning(
+                    "Import PDF button not found on %s (current=%s)",
+                    self.serial, self.d.app_current(),
+                )
+                return
+        # Wait for the SAF picker to come up instead of sleeping a fixed 3s
+        # (fast when the picker is warm, and no worse when it is cold).
+        if not self.d(description="Show roots").wait(timeout=10.0):
+            logger.info("SAF picker did not surface 'Show roots' (may already be open)")
+        self._navigate_saf(pdf_name, timeout)
+        logger.info("PDF '%s' imported on %s", pdf_name, self.serial)
+
+    def debug_set_access(self, doc_id: str, at_ms: int) -> None:
+        self.adb.shell(
+            "am broadcast -n com.picpocket.app/.debug.TestSyncTriggerReceiver "
+            "-a com.picpocket.app.action.TEST_SET_ACCESS "
+            f"--es document_id {doc_id} --el at {int(at_ms)}",
+            timeout=10,
+        )
+
+    def debug_set_retention(self, days: int) -> None:
+        self.adb.shell(
+            "am broadcast -n com.picpocket.app/.debug.TestSyncTriggerReceiver "
+            "-a com.picpocket.app.action.TEST_SET_RETENTION "
+            f"--ei days {int(days)}",
+            timeout=10,
+        )
+
+    def debug_set_policy(self, doc_id: str, policy: str) -> None:
+        self.adb.shell(
+            "am broadcast -n com.picpocket.app/.debug.TestSyncTriggerReceiver "
+            "-a com.picpocket.app.action.TEST_SET_POLICY "
+            f"--es document_id {doc_id} --es policy {policy}",
+            timeout=10,
+        )
+
+    def open_sync_screen(self, timeout: float = 15.0) -> bool:
+        """Open Settings -> Sync, retrying until the Sync screen is up.
+
+        The Sync row is tapped from the hierarchy bounds because the text
+        selector can miss it; the top status card confirms the screen.
+        """
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self.open_settings() and self.tap_text_by_bounds("Sync", timeout=3.0):
+                check = time.time() + 5.0
+                while time.time() < check:
+                    if (self.hierarchy_contains("Sync setup", timeout=0.5, kind="text", exact=True)
+                            or self.hierarchy_contains("Set up sync", timeout=0.5, kind="text", exact=True)):
+                        return True
+                    time.sleep(0.5)
+            self._go_home(timeout=8.0)
+        return False
 
     def ensure_drive_configured(self, timeout: float = 120.0):
         self.open_app()
-        time.sleep(1)
-        self.open_settings()
-        self.d(text="Sync").click()
-        time.sleep(1)
-        connect_btn = self.d(text="Select Folder")
-        if not connect_btn.wait(timeout=5.0):
+        if not self.open_sync_screen():
+            logger.warning("Sync screen did not open on %s", self.serial)
+            return
+        if self.tap_text_by_bounds("Configure manually", timeout=5.0):
+            pass
+        elif self.tap_text_by_bounds("Select Folder", timeout=2.0):
+            pass
+        else:
             logger.info("Drive sync already configured on %s", self.serial)
             self.d.press("back")
             return
-        connect_btn.click()
-        time.sleep(2)
-        self._select_nextcloud_root(timeout)
-        allow_btn = self.d(text="ALLOW")
-        if allow_btn.wait(timeout=5.0):
-            allow_btn.click()
-            time.sleep(2)
-        toggle_elem = self.d(description="Toggle sync")
-        if toggle_elem.wait(timeout=5.0):
-            toggle_elem.click()
-            time.sleep(2)
+        watcher = SyncWatcher(self.adb)
+        watcher.arm()
+        try:
+            self._select_nextcloud_root(timeout)
+        except TimeoutError:
+            # A stray back/tap can cancel DocumentsUI. The app then shows
+            # "Folder selection cancelled" with Try Again; retry once, exactly
+            # what a user would do.
+            if not self.tap_text_by_bounds("Try Again", timeout=3.0):
+                raise
+            logger.warning(
+                "Folder selection was cancelled on %s; retrying after Try Again",
+                self.serial,
+            )
+            self._select_nextcloud_root(timeout)
+        self.tap_text_by_bounds("ALLOW", timeout=15.0)
+        if self.hierarchy_contains("Enable sync to start syncing", timeout=0.5, kind="text"):
+            # Current builds enable sync as soon as the folder is picked;
+            # only toggle when the app is still showing the OFF hint.
+            self.tap_text_by_bounds("Toggle sync", timeout=5.0)
+        # Folder selection auto-enables and starts a sync. Wait for it to
+        # finish so the test's own sync does not collide with the auto-sync.
+        try:
+            watcher.wait_for_sync(timeout=60.0)
+        except TimeoutError:
+            logger.warning(
+                "Auto-sync after folder selection did not complete on %s",
+                self.serial,
+            )
         self._go_home(timeout=10.0)
         logger.info("Drive configured on %s", self.serial)
 
@@ -342,6 +467,113 @@ class UiDevice:
         logger.warning("Local doc '%s' not found on %s", name, self.serial)
         return None
 
+    def wait_for_local_doc(self, needle: str, timeout: float = 120.0,
+                           expected_pages: Optional[int] = None) -> Optional[str]:
+        """Wait until a document whose stored name contains [needle] exists.
+
+        The import creates the document record before the first page and bumps
+        the metadata version once per page. Waiting only for the record is
+        therefore enough for a sync trigger, but not for a test that kills the
+        app: the import is still running and its remaining pages are lost on a
+        force-stop. Pass expected_pages to wait until the newest metadata lists
+        that many pages, i.e. the import has finished.
+        """
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            for stored_name, doc_id in self.list_local_docs():
+                if needle not in stored_name:
+                    continue
+                if expected_pages is None:
+                    return doc_id
+                meta = self.read_device_metadata(doc_id)
+                if len((meta or {}).get("pages") or []) >= expected_pages:
+                    return doc_id
+            time.sleep(2)
+        logger.warning(
+            "Local doc containing '%s' not found on %s%s",
+            needle, self.serial,
+            f" with {expected_pages} pages" if expected_pages is not None else "",
+        )
+        return None
+
+    def wait_for_network(self, up: bool, host: str = "10.0.2.2", timeout: float = 30.0) -> bool:
+        """Wait until [host] is reachable/unreachable via ICMP."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            out = self.adb.shell(f"ping -c 1 -W 1 {host} 2>/dev/null || true", timeout=5) or ""
+            reachable = "1 received" in out
+            if reachable == up:
+                return True
+            time.sleep(1)
+        return False
+
+    def app_network_state(self) -> Optional[bool]:
+        """True when Android has an active default network; None when unknown.
+
+        This is the state the app's DriveConnectivityChecker sees. ICMP alone
+        is not enough: `svc data disable` can kill the route while the active
+        network (and NET_CAPABILITY_INTERNET) remains visible to the app.
+        """
+        try:
+            out = self.adb.shell(
+                "dumpsys connectivity 2>/dev/null | "
+                "grep 'Active default network'",
+                timeout=10,
+            )
+        except Exception:  # noqa: BLE001 - unknown is safer than claiming offline
+            return None
+        if not out:
+            return None
+        return "Active default network: none" not in out
+
+    def is_app_network_offline(self) -> bool:
+        return self.app_network_state() is False
+
+    def wait_for_app_network(self, online: bool, timeout: float = 300.0) -> bool:
+        """Wait for the app-visible network state, with ICMP for the online case."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            state = self.app_network_state()
+            if state is not None and state == online:
+                if not online:
+                    return True
+                # Online also needs the route the sync server uses.
+                out = self.adb.shell(
+                    "ping -c 1 -W 1 10.0.2.2 2>/dev/null || true", timeout=5,
+                ) or ""
+                if "1 received" in out:
+                    return True
+            time.sleep(1)
+        return False
+
+    def set_app_network(self, online: bool, timeout: float = 90.0) -> None:
+        """Put the emulator into the app-visible online/offline state.
+
+        Uses airplane mode, which removes the active default network instead of
+        only breaking the ICMP route. Airplane mode off then restores the
+        stabilized cellular/eth0 path.
+        """
+        if online:
+            self.adb.shell("cmd connectivity airplane-mode disable", timeout=15)
+            self.adb.shell("svc data enable", timeout=15)
+            self.adb.shell("svc wifi disable", timeout=15)
+        else:
+            self.adb.shell("cmd connectivity airplane-mode enable", timeout=15)
+        if not self.wait_for_app_network(online, timeout=timeout):
+            raise NetworkUnavailableError(
+                f"Could not set app network online={online} on {self.serial}; "
+                f"active state={self.app_network_state()}",
+            )
+
+    def wait_for_process_exit(self, package: str = APP_PACKAGE, timeout: float = 10.0) -> bool:
+        """Wait until [package] has no running process."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if not (self.adb.shell(f"pidof {package} 2>/dev/null || true", timeout=5) or "").strip():
+                return True
+            time.sleep(0.5)
+        return False
+
     def _go_home(self, timeout: float = 10.0):
         deadline = time.time() + timeout
         back_presses = 0
@@ -356,52 +588,46 @@ class UiDevice:
                 if back_presses < 2:
                     self.d.press("back")
                     back_presses += 1
-                    time.sleep(1)
+                    time.sleep(0.5)
                     continue
                 logger.warning(
                     "App not foreground in _go_home (current=%s); relaunching on %s",
                     current, self.serial,
                 )
                 self.d.app_start(APP_PACKAGE)
-                time.sleep(3)
                 deadline = time.time() + 10.0
                 back_presses = 0
                 continue
             back_presses = 0
-            if self.d(text="PicPocket").exists or self.d(text="No documents yet").exists:
+            if (self.hierarchy_contains("PicPocket", timeout=0.2, kind="text", exact=True)
+                    or self.hierarchy_contains("No documents yet", timeout=0.2, kind="text", exact=True)):
                 return
-            if self.d(text="PicPocket").wait(timeout=3.0):
+            if self.hierarchy_contains("PicPocket", timeout=3.0, kind="text", exact=True):
                 return
             self.d.press("back")
-            time.sleep(1)
+            time.sleep(0.5)
 
     def _navigate_saf(self, target_file: str, timeout: float):
+        """Select one file in the SAF picker.
+
+        Every tap goes through _tap_retry: the picker re-renders its roots list
+        while the drawer animates, so a node located by `.exists` can be stale
+        by the time `.click()` reads its bounds (StaleObjectException).
+        """
         deadline = time.time() + timeout
-        roots_opened = False
         while time.time() < deadline:
-            if self.d(text=target_file).exists:
-                self.d(text=target_file).click()
-                time.sleep(3)
+            if self._tap_retry(lambda: self.d(text=target_file), target_file, timeout=5.0):
                 logger.info("SAF: selected file '%s' on %s", target_file, self.serial)
                 return
-            if roots_opened:
-                downloads = self.d(text="Downloads")
-                if downloads.exists:
-                    downloads.click()
-                    time.sleep(3)
-                    roots_opened = False
-                    continue
-            show_roots = self.d(description="Show roots")
-            if show_roots.exists:
-                show_roots.click()
-                roots_opened = True
-                time.sleep(2)
-                downloads = self.d(text="Downloads")
-                if downloads.exists:
-                    downloads.click()
-                    time.sleep(3)
-                    roots_opened = False
-            time.sleep(2)
+
+            # Downloads is either already on screen or inside the roots drawer.
+            if self._tap_retry(lambda: self.d(text="Downloads"), "Downloads", timeout=5.0):
+                continue
+            if self._tap_retry(
+                lambda: self.d(description="Show roots"), "Show roots", timeout=5.0,
+            ):
+                self._tap_retry(lambda: self.d(text="Downloads"), "Downloads", timeout=5.0)
+            time.sleep(1)
         raise TimeoutError(f"Could not find '{target_file}' in SAF picker")
 
     def _tap_retry(self, find, description: str, timeout: float = 15.0):
@@ -427,66 +653,187 @@ class UiDevice:
         logger.error("SAF: could not tap '%s' on %s: %s", description, self.serial, last_err)
         return False
 
-    def select_saf_folder(self, folder_path: str, timeout: float = 60.0):
-        """Select a folder in the SAF picker, handling both navigation states.
+    def _saf_breadcrumbs(self) -> Optional[list[str]]:
+        """Return the SAF picker breadcrumb titles, root first.
+
+        None means the picker hierarchy could not be read this second (for
+        example while DocumentsUI is loading a provider); an empty list means
+        it was read successfully and has no breadcrumbs.
+        """
+        breadcrumb_id = "com.google.android.documentsui:id/breadcrumb_text"
+        try:
+            root = ET.fromstring(self.d.dump_hierarchy())
+        except Exception:  # noqa: BLE001 - a dump can race a provider load
+            root = None
+        if root is not None:
+            crumbs = []
+            for node in root.iter("node"):
+                if node.get("resource-id") != breadcrumb_id:
+                    continue
+                text = (node.get("text") or "").strip()
+                if text:
+                    crumbs.append(text)
+            return crumbs
+        # The dump RPC waits for an idle window and can time out while
+        # DocumentsUI is loading a provider; the accessibility selectors still
+        # answer, so read the breadcrumb nodes through them instead.
+        try:
+            count = len(self.d(resourceId=breadcrumb_id))
+            crumbs = []
+            for i in range(count):
+                el = self.d(resourceId=breadcrumb_id, instance=i)
+                if el.exists:
+                    text = (el.get_text() or "").strip()
+                    if text:
+                        crumbs.append(text)
+            return crumbs
+        except Exception:  # noqa: BLE001 - picker not responsive
+            return None
+
+    def select_saf_folder(self, folder_path: str, timeout: float = 90.0,
+                          provider: str = "Nextcloud"):
+        """Select a folder in the SAF picker without trusting a name alone.
+
+        The device and the cloud provider can both expose a folder with the
+        same name (the test fixtures create /sdcard/PicPocketTest as well as
+        the Nextcloud PicPocketTest). DocumentsUI keeps the previous folder
+        list visible for a moment after the provider is tapped, so tapping by
+        name at that point selects the local folder. Wait until the provider's
+        breadcrumb is on screen, and only tap "USE THIS FOLDER" once the
+        breadcrumbs show the exact requested path.
 
         folder_path may be nested ("PicPocketTest/w1"): each segment is entered
         in turn and "USE THIS FOLDER" is only tapped once the breadcrumb shows
-        the final segment, so the Nextcloud root itself is never selected.
-
-        Path B (consecutive): picker already open inside the target folder
-        (breadcrumb shows it) — "USE THIS FOLDER" is immediately available.
-        Path A (first-time): picker opens elsewhere — tap "Show roots", open
-        the Nextcloud provider, tap the target folder, confirm with
-        "USE THIS FOLDER".
+        the final segment, so the provider root itself is never selected.
         """
+        if not self.wait_for_app_network(True, timeout=60.0):
+            raise NetworkUnavailableError(
+                f"Emulator network is offline; cannot select '{folder_path}' "
+                f"on {self.serial}",
+            )
         segments = [s for s in folder_path.split("/") if s]
-        final = segments[-1]
         deadline = time.time() + timeout
-        breadcrumb_id = "com.google.android.documentsui:id/breadcrumb_text"
-        entered_nextcloud = False
+        # Give the provider time to load its listing before retrying the tap;
+        # re-tapping while it is loading can restart the load indefinitely.
+        provider_wait_until = 0.0
+        saw_provider = False
+        unreadable = 0
         while time.time() < deadline:
-            breadcrumb = self.d(resourceId=breadcrumb_id, text=final)
-            if breadcrumb.exists:
-                if self._tap_retry(lambda: self.d(text="USE THIS FOLDER"),
-                                   "USE THIS FOLDER"):
-                    time.sleep(2)
-                    logger.info("SAF: inside '%s', tapped USE THIS FOLDER on %s",
-                                final, self.serial)
-                    return
-
-            if not entered_nextcloud:
-                if self._tap_retry(lambda: self.d(description="Show roots"), "Show roots"):
-                    time.sleep(2)
-                    logger.info("SAF: roots shown on %s", self.serial)
-                if self._tap_retry(lambda: self.d(text="Nextcloud"), "Nextcloud"):
-                    time.sleep(3)
-                    entered_nextcloud = True
-                    logger.info("SAF: tapped Nextcloud provider on %s", self.serial)
-
-            advanced = False
-            for seg in segments:
-                if self.d(resourceId=breadcrumb_id, text=seg).exists:
+            current_app = self.d.app_current()
+            if current_app.get("package") != "com.google.android.documentsui":
+                # The picker returned without a URI (a stray back/tap can
+                # cancel it). The app shows "Folder selection cancelled" with
+                # a Try Again button; behave like the user and reopen it.
+                if self.tap_text_by_bounds("Try Again", timeout=2.0):
+                    logger.warning(
+                        "SAF: folder picker was cancelled; tapped Try Again on %s",
+                        self.serial,
+                    )
+                    provider_wait_until = 0.0
+                    saw_provider = False
+                    time.sleep(1)
                     continue
-                if self.d(text=seg).exists:
-                    if self._tap_retry(lambda: self.d(text=seg), seg):
-                        time.sleep(3)
-                        logger.info("SAF: tapped folder '%s' in Nextcloud on %s",
-                                    seg, self.serial)
-                        advanced = True
-                    break
-            if advanced:
-                continue
-
-            if entered_nextcloud:
-                texts = [tv.get_text() for tv in
-                         self.d(className="android.widget.TextView") if tv.get_text()]
-                logger.warning(
-                    "SAF: '%s' not found after entering Nextcloud on %s — visible texts: %s",
-                    final, self.serial, texts,
+                logger.error(
+                    "SAF: picker is not foreground and no Try Again is visible "
+                    "on %s; current=%s", self.serial, current_app,
+                )
+                raise TimeoutError(
+                    f"SAF picker disappeared while selecting '{folder_path}'",
                 )
 
-            time.sleep(2)
+            crumbs = self._saf_breadcrumbs()
+            if not crumbs:
+                # A slow provider can make DocumentsUI's main thread trip an
+                # ANR dialog. Keep it alive with "Wait" instead of timing out
+                # against a window that is no longer the picker.
+                try:
+                    wait_btn = self.d(resourceId="android:id/aerr_wait")
+                    if wait_btn.exists:
+                        wait_btn.click()
+                        logger.warning(
+                            "SAF: tapped 'Wait' on an unresponsive-app dialog on %s",
+                            self.serial,
+                        )
+                        time.sleep(1)
+                        continue
+                except Exception:  # noqa: BLE001 - dialog may be closing
+                    pass
+            if crumbs is None:
+                # Neither the dump nor the selectors could read the picker.
+                # Keep waiting, but leave a trace: a persistent unreadable
+                # state (e.g. an ANR dialog) used to look like a silent
+                # 120-second timeout with no clue why.
+                unreadable += 1
+                if unreadable in (5, 30):
+                    logger.warning(
+                        "SAF: picker hierarchy unreadable on %s (current=%s)",
+                        self.serial, self.d.app_current(),
+                    )
+                time.sleep(1)
+                continue
+            unreadable = 0
+
+            if provider not in crumbs:
+                if saw_provider:
+                    # A same-named folder from the stale local listing was
+                    # tapped; we are no longer under the provider. Retry the
+                    # provider immediately instead of waiting out the load.
+                    saw_provider = False
+                    provider_wait_until = 0.0
+                    continue
+                if time.time() < provider_wait_until:
+                    time.sleep(1)
+                    continue
+                if not self.d(text="Open from").exists:
+                    if self._tap_retry(lambda: self.d(description="Show roots"),
+                                       "Show roots"):
+                        logger.info("SAF: roots shown on %s", self.serial)
+                if self._tap_retry(lambda: self.d(text=provider), provider):
+                    logger.info("SAF: tapped %s provider on %s", provider, self.serial)
+                    provider_wait_until = time.time() + 45.0
+                time.sleep(1)
+                continue
+
+            saw_provider = True
+            current = crumbs[crumbs.index(provider) + 1:]
+            if current == segments:
+                if self._tap_retry(lambda: self.d(text="USE THIS FOLDER"),
+                                   "USE THIS FOLDER"):
+                    logger.info("SAF: inside '%s', tapped USE THIS FOLDER on %s",
+                                "/".join(segments), self.serial)
+                    return
+                time.sleep(1)
+                continue
+
+            if current and current != segments[:len(current)]:
+                # Deeper than, or in a different branch from, the requested
+                # folder (the picker can remember the last location). Go up
+                # one level instead of selecting the wrong folder.
+                logger.info(
+                    "SAF: backing up from %s to reach %s on %s",
+                    "/".join(current), "/".join(segments), self.serial,
+                )
+                self.d.press("back")
+                time.sleep(1)
+                continue
+
+            next_segment = segments[len(current)]
+            if self._tap_retry(lambda: self.d(text=next_segment), next_segment):
+                logger.info("SAF: tapped folder '%s' in %s on %s",
+                            next_segment, provider, self.serial)
+            time.sleep(1)
+        try:
+            current = self.d.app_current()
+            texts = [
+                tv.get_text() for tv in self.d(className="android.widget.TextView")
+                if tv.get_text()
+            ]
+        except Exception:  # noqa: BLE001 - diagnostics only
+            current, texts = None, []
+        logger.error(
+            "SAF: could not select '%s' on %s; current=%s texts=%s",
+            folder_path, self.serial, current, texts,
+        )
         raise TimeoutError(f"Could not select folder '{folder_path}' in SAF picker")
 
     def _select_nextcloud_root(self, timeout: float):
