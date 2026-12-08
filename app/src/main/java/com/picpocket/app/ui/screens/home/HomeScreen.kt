@@ -60,6 +60,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.FloatingActionButtonDefaults
@@ -101,6 +102,8 @@ import androidx.compose.foundation.layout.FlowRow
 import com.picpocket.app.data.model.Document
 import com.picpocket.app.data.model.LocalContentPolicy
 import com.picpocket.app.data.model.Tag
+import com.picpocket.app.drive.SyncState
+import com.picpocket.app.drive.sync.SyncProgress
 import com.picpocket.app.domain.export.PageSize
 import com.picpocket.app.R
 import com.picpocket.app.ui.components.MatchMode
@@ -178,6 +181,7 @@ fun HomeScreen(
 
     Scaffold(
         topBar = {
+            Column {
             TopAppBar(
                 title = {
                     Column {
@@ -312,6 +316,12 @@ fun HomeScreen(
                     }
                 },
             )
+            SyncStatusStrip(
+                syncState = state.syncState,
+                progress = state.syncProgress,
+                onRetry = viewModel::retrySync,
+            )
+            }
         },
         floatingActionButton = {
             if (!state.selectionMode && state.documents.isNotEmpty()) {
@@ -744,6 +754,75 @@ fun HomeScreen(
                 }
             },
         )
+    }
+}
+
+@Composable
+private fun SyncStatusStrip(
+    syncState: SyncState,
+    progress: SyncProgress?,
+    onRetry: () -> Unit,
+) {
+    when (syncState) {
+        is SyncState.Syncing -> {
+            Column(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        progress?.detail ?: "Syncing…",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (progress != null && progress.pageTotal > 0) {
+                        Text(
+                            "${progress.pageDone}/${progress.pageTotal}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                val fraction = progress?.fraction
+                if (fraction != null) {
+                    LinearProgressIndicator(
+                        progress = { fraction },
+                        modifier = Modifier.fillMaxWidth().height(3.dp),
+                    )
+                } else {
+                    LinearProgressIndicator(
+                        modifier = Modifier.fillMaxWidth().height(3.dp),
+                    )
+                }
+            }
+        }
+
+        is SyncState.Interrupted, is SyncState.Skipped, is SyncState.Error -> {
+            val message = when (syncState) {
+                is SyncState.Interrupted -> "Sync was interrupted. Tap Retry."
+                is SyncState.Skipped -> syncState.reason
+                is SyncState.Error -> syncState.message
+                else -> ""
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    message,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (syncState is SyncState.Error) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(onClick = onRetry) { Text("Retry") }
+            }
+        }
+
+        else -> Unit
     }
 }
 

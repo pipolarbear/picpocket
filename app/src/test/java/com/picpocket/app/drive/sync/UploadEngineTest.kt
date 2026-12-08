@@ -31,6 +31,7 @@ class UploadEngineTest {
     private val driveFileManager = mockk<DriveFileManager>()
     private val documentStore = mockk<DocumentStore>()
     private val localDriveIndex = mockk<LocalDriveIndex>()
+    private val encryptionManager = mockk<com.picpocket.app.drive.EncryptionManager>(relaxed = true)
 
     private lateinit var uploadEngine: UploadEngine
 
@@ -38,7 +39,14 @@ class UploadEngineTest {
     fun setUp() {
         every { localDriveIndex.getRootTreeUri() } returns "content://tree/"
         every { localDriveIndex.passphraseCount } returns 1
-        uploadEngine = UploadEngine(driveFileManager, documentStore, localDriveIndex)
+        every { encryptionManager.uploadedSize(any()) } returns 3L
+        uploadEngine = UploadEngine(
+            driveFileManager,
+            documentStore,
+            localDriveIndex,
+            encryptionManager,
+            SyncProgressTracker(),
+        )
     }
 
     private fun doc(id: String, pages: List<StoredPage>): StoredDocument =
@@ -102,7 +110,12 @@ class UploadEngineTest {
         coEvery { documentStore.metadataVersion("doc-1") } returns 4
         coEvery { driveFileManager.createDocFolder(any(), any()) } returns true
         every { documentStore.pageFile("doc-1", "abc123.jpg") } returns tempPage()
-        coEvery { driveFileManager.listFileNames("content://tree/", "doc-1") } returns listOf("stale.jpg", MetadataNaming.name(3, 1))
+        coEvery { driveFileManager.listFileLengths("content://tree/", "doc-1") } returns mapOf(
+            "stale.jpg" to 1L,
+            MetadataNaming.name(3, 1) to 1L,
+        )
+        coEvery { driveFileManager.listFileNames("content://tree/", "doc-1") } returns
+            listOf("stale.jpg", MetadataNaming.name(3, 1))
         coEvery { driveFileManager.writeFile(any(), any(), any(), any()) } returns WriteOutcome.Verified
         coEvery { driveFileManager.deleteFileByName(any(), any(), any()) } returns true
         coEvery { documentStore.writeMetadataAt("doc-1", d, 4, 1) } returns Result.success(Unit)
@@ -114,6 +127,38 @@ class UploadEngineTest {
         coVerify { driveFileManager.deleteFileByName("content://tree/", "doc-1", "stale.jpg") }
         coVerify { driveFileManager.deleteFileByName("content://tree/", "doc-1", MetadataNaming.name(3, 1)) }
         coVerify { documentStore.writeMetadataAt("doc-1", d, 4, 1) }
+    }
+
+    @Test
+    fun `pushDocument forceAllPages repairs a page whose remote length looks right`() = runTest {
+        val d = doc(
+            "doc-1",
+            listOf(
+                StoredPage(
+                    pageNumber = 1,
+                    filename = "abc123.jpg",
+                    fileSizeBytes = 3,
+                    createdAt = 0L,
+                ),
+            ),
+        )
+        coEvery { documentStore.readMetadata("doc-1") } returns Result.success(d)
+        coEvery { documentStore.metadataVersion("doc-1") } returns 4
+        coEvery { driveFileManager.createDocFolder(any(), any()) } returns true
+        every { documentStore.pageFile("doc-1", "abc123.jpg") } returns tempPage()
+        // The provider claims the interrupted page is complete.
+        coEvery { driveFileManager.listFileLengths("content://tree/", "doc-1") } returns
+            mapOf("abc123.jpg" to 3L)
+        coEvery { driveFileManager.listFileNames("content://tree/", "doc-1") } returns
+            listOf("abc123.jpg")
+        coEvery { driveFileManager.writeFile(any(), any(), any(), any()) } returns
+            WriteOutcome.Verified
+        coEvery { documentStore.writeMetadataAt("doc-1", d, 4, 1) } returns Result.success(Unit)
+
+        val result = uploadEngine.pushDocument("doc-1", 1, forceAllPages = true)
+
+        assertTrue(result)
+        coVerify { driveFileManager.writeFile(any(), any(), eq("abc123.jpg"), any()) }
     }
 
     @Test

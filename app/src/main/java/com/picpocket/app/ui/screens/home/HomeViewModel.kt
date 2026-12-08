@@ -20,7 +20,9 @@ import com.picpocket.app.domain.export.PageSize
 import com.picpocket.app.domain.export.PdfGenerator
 import com.picpocket.app.domain.render.PageThumbCache
 import com.picpocket.app.domain.storage.FolderWriter
+import com.picpocket.app.drive.SyncState
 import com.picpocket.app.drive.sync.SyncManager
+import com.picpocket.app.drive.sync.SyncProgress
 import com.picpocket.app.ui.components.MatchMode
 import com.picpocket.app.util.ZipUtil
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -88,6 +90,9 @@ data class HomeUiState(
     val deferredCount: Int = 0,
     /** A document is being written into a picked SAF folder. */
     val savingToShareTarget: Boolean = false,
+    /** App-scoped sync status shown in the Home top bar. */
+    val syncState: SyncState = SyncState.Idle,
+    val syncProgress: SyncProgress? = null,
 )
 
 @HiltViewModel
@@ -155,6 +160,14 @@ class HomeViewModel @Inject constructor(
     )
 
     init {
+        viewModelScope.launch {
+            combine(syncManager.syncState, syncManager.syncProgress) { state, progress ->
+                state to progress
+            }.collect { (state, progress) ->
+                _uiState.update { it.copy(syncState = state, syncProgress = progress) }
+            }
+        }
+
         viewModelScope.launch {
             workflowRepository.observeDeferredCount().collect { count ->
                 _uiState.update { it.copy(deferredCount = count) }
@@ -472,6 +485,10 @@ class HomeViewModel @Inject constructor(
     fun setFilterMatchMode(mode: MatchMode) {
         _filterMatchMode.value = mode
         _uiState.update { it.copy(filterMatchMode = mode) }
+    }
+
+    fun retrySync() {
+        syncManager.startSync()
     }
 
     fun importPdf(uri: Uri) {

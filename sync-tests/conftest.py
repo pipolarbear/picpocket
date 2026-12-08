@@ -1,5 +1,6 @@
 import logging
 import os
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -8,7 +9,7 @@ import pytest
 
 from devices.adb import AdbDevice
 from devices.ui import UiDevice
-from devices.tracing import SyncWatcher
+from devices.tracing import NetworkUnavailableError, SyncWatcher
 from infra import nextcloud
 
 logging.basicConfig(
@@ -22,17 +23,41 @@ APK_PATH = str(_project_root / "app/build/outputs/apk/debug/app-debug.apk")
 _SERIALS = ("emulator-5554", "emulator-5556")
 
 
-def _dump_failure_diagnostics() -> None:
-    """Dump sync-relevant logcat + Nextcloud container logs on test failure.
+_FAILURE_DIR = _project_root / "tmp" / "test-logs" / "failures"
 
-    The sync failures are bridge-staleness races whose exact cause is only
-    visible in the device's own SyncManager/DownloadEngine logcat and in the
-    server's request logs (e.g. a WebDAV GET that 404s). The teardown clears
-    logcat and the session teardown stops the container, so capture both at
-    the moment the test fails.
+
+def _failure_dir() -> Path:
+    _FAILURE_DIR.mkdir(parents=True, exist_ok=True)
+    return _FAILURE_DIR
+
+
+def _shell_run_as(serial: str, command: str, timeout: int = 10) -> str:
+    try:
+        return subprocess.run(
+            [
+                "adb", "-s", serial, "shell",
+                f"run-as com.picpocket.app {command} 2>/dev/null",
+            ],
+            capture_output=True, text=True, timeout=timeout,
+        ).stdout or ""
+    except Exception:  # noqa: BLE001 - diagnostics must never fail the run
+        return ""
+
+
+def _dump_failure_diagnostics() -> str:
+    """Capture the live app/UI/remote state at the moment a test fails.
+
+    Returns the text so the per-failure artifact can be written immediately;
+    the same text is also logged for the end-of-session report. A flaky test
+    often passes on rerun, so the state at failure time is the only reliable
+    evidence.
     """
-    # Only dump devices that are actually online: `adb -s emulator-5556` on an
-    # absent device blocks for the full timeout and delays every failure dump.
+    lines: list[str] = []
+
+    def emit(text: str = "") -> None:
+        lines.append(text)
+        logger.info(text)
+
     online: set[str] = set()
     try:
         devices_out = subprocess.run(
@@ -42,16 +67,20 @@ def _dump_failure_diagnostics() -> None:
             if "\tdevice" in line:
                 online.add(line.split("\t")[0])
     except Exception as e:  # noqa: BLE001 - diagnostics must never fail the run
-        logger.warning("adb devices failed while collecting diagnostics: %s", e)
+        emit(f"adb devices failed: {e}")
+
+    stamp = time.strftime("%Y%m%d-%H%M%S")
     for serial in [s for s in _SERIALS if s in online]:
+        emit(f"===== {serial} =====")
+
         try:
             out = subprocess.run(
                 ["adb", "-s", serial, "logcat", "-d"],
                 capture_output=True, text=True, timeout=30,
             ).stdout or ""
         except Exception as e:  # noqa: BLE001 - diagnostic must never fail the run
-            logger.warning("logcat dump %s failed: %s", serial, e)
-            continue
+            emit(f"logcat dump failed: {e}")
+            out = ""
         relevant = [
             l for l in out.splitlines()
             if any(t in l for t in (
@@ -64,20 +93,149 @@ def _dump_failure_diagnostics() -> None:
                 "PdfPageImporter", "ScannerViewModel", "importPdf",
             ))
         ]
-        logger.info("===== %s logcat (%d relevant lines) =====", serial, len(relevant))
-        for line in relevant[-120:]:
-            logger.info("  %s", line)
+        emit(f"===== {serial} logcat ({len(relevant)} relevant lines) =====")
+        for line in relevant[-160:]:
+            emit(f"  {line}")
+
+        for label, command in (
+            ("sync_status", "cat shared_prefs/sync_status.xml"),
+            ("sync_settings", "cat shared_prefs/sync_settings.xml"),
+            ("drive_index", "cat files/drive_index.json"),
+            ("local_docs", "ls files/documents/"),
+        ):
+            value = _shell_run_as(serial, command).strip()
+            emit(f"--- {serial} {label} ---")
+            emit(value[:6000])
+
+        try:
+            activity = subprocess.run(
+                [
+                    "adb", "-s", serial, "shell",
+                    "dumpsys activity activities | grep -E "
+                    "'topResumedActivity|mResumedActivity'",
+                ],
+                capture_output=True, text=True, timeout=15,
+            ).stdout.strip()
+        except Exception as e:  # noqa: BLE001
+            activity = f"dumpsys failed: {e}"
+        emit(f"--- {serial} activity ---")
+        emit(activity[:2000])
+
+        try:
+            network = subprocess.run(
+                [
+                    "adb", "-s", serial, "shell",
+                    "dumpsys connectivity 2>/dev/null | "
+                    "grep 'Active default network'",
+                ],
+                capture_output=True, text=True, timeout=15,
+            ).stdout.strip()
+        except Exception as e:  # noqa: BLE001
+            network = f"dumpsys connectivity failed: {e}"
+        emit(f"--- {serial} active network ---")
+        emit(network[:2000])
+
+        try:
+            ping = subprocess.run(
+                [
+                    "adb", "-s", serial, "shell",
+                    "ping -c 1 -W 1 10.0.2.2 2>/dev/null || true",
+                ],
+                capture_output=True, text=True, timeout=15,
+            ).stdout.strip()
+        except Exception as e:  # noqa: BLE001
+            ping = f"ping failed: {e}"
+        emit(f"--- {serial} ping 10.0.2.2 ---")
+        emit(ping[:1000])
+
+        try:
+            subprocess.run(
+                ["adb", "-s", serial, "shell",
+                 "uiautomator dump /sdcard/failure-ui.xml"],
+                capture_output=True, text=True, timeout=20,
+            )
+            hierarchy = subprocess.run(
+                ["adb", "-s", serial, "shell", "cat /sdcard/failure-ui.xml"],
+                capture_output=True, text=True, timeout=15,
+            ).stdout.strip()
+            emit(f"--- {serial} ui hierarchy (truncated) ---")
+            emit(hierarchy[:12000])
+        except Exception as e:  # noqa: BLE001
+            emit(f"ui hierarchy failed: {e}")
+
+        try:
+            screenshot = _failure_dir() / f"{stamp}-{serial}.png"
+            with screenshot.open("wb") as handle:
+                subprocess.run(
+                    ["adb", "-s", serial, "exec-out", "screencap", "-p"],
+                    stdout=handle, stderr=subprocess.DEVNULL, timeout=20,
+                )
+            emit(f"--- {serial} screenshot: {screenshot} ---")
+        except Exception as e:  # noqa: BLE001
+            emit(f"screenshot failed: {e}")
+
+    try:
+        from oracle.nextcloud_oracle import NextcloudOracle
+
+        oracle = NextcloudOracle(subdir=os.environ.get("NEXTCLOUD_SUBDIR", ""))
+        emit("===== remote state =====")
+        for name, is_collection in oracle._list_entries("/PicPocketTest"):
+            emit(f"  {name} dir={is_collection}")
+        emit(
+            "  .sync-lock dir="
+            f"{oracle.file_exists('/PicPocketTest/.sync-lock')} token="
+            f"{oracle.file_exists('/PicPocketTest/.sync-lock/lock.json')}",
+        )
+    except Exception as e:  # noqa: BLE001
+        emit(f"remote state failed: {e}")
+
     try:
         out = subprocess.run(
             ["docker", "logs", "--tail", "120", "sync-tests-nextcloud-1"],
             capture_output=True, text=True, timeout=30,
         ).stdout or ""
+        emit("===== nextcloud container logs (tail 120) =====")
+        for line in out.splitlines()[-120:]:
+            emit(f"  {line}")
     except Exception as e:  # noqa: BLE001
-        logger.warning("nextcloud container log dump failed: %s", e)
-        return
-    logger.info("===== nextcloud container logs (tail 120) =====")
-    for line in out.splitlines()[-120:]:
-        logger.info("  %s", line)
+        emit(f"nextcloud container log dump failed: {e}")
+
+    return "\n".join(lines)
+
+
+def _write_failure_artifact(item, report, diagnostics: str) -> None:
+    """Write a failed test's report + live diagnostics before the session ends."""
+    try:
+        worker = os.environ.get("NEXTCLOUD_SUBDIR", "serial") or "serial"
+        serial = os.environ.get("EMULATOR_SERIAL", "") or "unknown"
+        slug = re.sub(r"[^A-Za-z0-9_.-]+", "_", item.nodeid)[:160]
+        path = _failure_dir() / (
+            f"{time.strftime('%Y%m%d-%H%M%S')}-{worker}-{serial}-"
+            f"{report.when}-{slug}.txt"
+        )
+        sections = [
+            f"nodeid: {item.nodeid}",
+            f"phase: {report.when}",
+            f"worker: {worker}",
+            f"emulator: {serial}",
+            "",
+            "===== failure =====",
+            getattr(report, "longreprtext", "") or "",
+            "",
+            "===== captured stdout =====",
+            (getattr(report, "capstdout", "") or "")[:50000],
+            "===== captured stderr =====",
+            (getattr(report, "capstderr", "") or "")[:50000],
+            "===== captured log =====",
+            (getattr(report, "caplog", "") or "")[:50000],
+            "===== live diagnostics =====",
+            diagnostics or "",
+        ]
+        path.write_text("\n".join(sections), encoding="utf-8")
+        (_failure_dir() / "LATEST.txt").write_text(f"{path}\n", encoding="utf-8")
+        logger.error("Failure artifact written to %s", path)
+    except Exception as e:  # noqa: BLE001 - diagnostics must never hide the failure
+        logger.warning("Could not write failure artifact: %s", e)
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -257,11 +415,16 @@ def _enable_tracing(device: AdbDevice):
         f"run-as {APP_PACKAGE} sh -c 'cat /data/local/tmp/tracing.xml > {tracing_xml}'",
         timeout=10,
     )
-    time.sleep(1)
-    verify = device.shell(
-        f"run-as {APP_PACKAGE} cat {tracing_xml} 2>/dev/null || true", timeout=10,
-    )
-    if "tracing_enabled" in verify:
+    verify = ""
+    deadline = time.time() + 5.0
+    while time.time() < deadline:
+        verify = device.shell(
+            f"run-as {APP_PACKAGE} cat {tracing_xml} 2>/dev/null || true", timeout=10,
+        )
+        if "tracing_enabled" in (verify or ""):
+            break
+        time.sleep(0.5)
+    if "tracing_enabled" in (verify or ""):
         logger.info("Tracing enabled on %s", device.serial)
     else:
         logger.error("Failed to enable Tracing on %s: %s", device.serial, verify.strip() or "empty")
@@ -295,7 +458,12 @@ def _stabilize_network(device: AdbDevice):
     # Switch to the stable ethernet-like data path (eth0) before tests run.
     device.shell("svc data enable", timeout=15)
     device.shell("svc wifi disable", timeout=15)
-    time.sleep(8)
+    deadline = time.time() + 30.0
+    while time.time() < deadline:
+        out = device.shell("ping -c 1 -W 1 10.0.2.2 2>/dev/null || true", timeout=5) or ""
+        if "1 received" in out:
+            break
+        time.sleep(1)
     logger.info("Network stabilized on %s (wifi off, eth0/cellular default)", device.serial)
 
 
@@ -397,7 +565,6 @@ def reset_state(request, serial_a, oracle):
         except Exception as e:
             logger.warning("Failed to clear Drive: %s", e)
         nextcloud.purge_drive()
-        time.sleep(2)
         logger.info("Test state reset complete (is_two=%s)", is_two)
 
     def _teardown():
@@ -504,7 +671,11 @@ def _clear_sync_state(device: AdbDevice, keep_config: bool = True):
     state_files = (
         "files/sync_retry.xml "
         "shared_prefs/sync_checkpoint.xml "
-        "files/sync_journal.json"
+        "files/sync_journal.json "
+        # Attempt/outcome journal: always reset. A test that force-stops
+        # mid-sync must not make the next test start with an interrupted
+        # attempt or a stale "another device is syncing" reason.
+        "shared_prefs/sync_status.xml"
     )
     if not keep_config:
         state_files += " files/drive_index.json shared_prefs/sync_settings.xml"
@@ -570,5 +741,14 @@ def pytest_runtest_makereport(item, call):
     outcome = yield
     rep = outcome.get_result()
     setattr(item, "rep_" + rep.when, rep)
-    if rep.when == "call" and rep.failed:
-        _dump_failure_diagnostics()
+    if rep.failed:
+        # Write the artifact before this session's teardown or a later test can
+        # overwrite the app/remote state. Do it for setup/call/teardown errors.
+        diagnostics = _dump_failure_diagnostics()
+        _write_failure_artifact(item, rep, diagnostics)
+        excinfo = getattr(call, "excinfo", None)
+        if excinfo is not None and isinstance(excinfo.value, NetworkUnavailableError):
+            reason = f"environment network unavailable: {excinfo.value}"
+            logger.warning("SKIP %s — %s", item.nodeid, reason)
+            rep.outcome = "skipped"
+            rep.longrepr = (str(item.fspath), 0, reason)

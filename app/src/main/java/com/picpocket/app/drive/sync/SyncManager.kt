@@ -55,13 +55,20 @@ class SyncManager @Inject constructor(
     private val syncMutex: SyncMutex,
     private val retentionManager: LocalRetentionManager,
     private val contentPolicy: DocumentContentPolicyStore,
+    private val progressTracker: SyncProgressTracker,
     @ApplicationScope private val appScope: CoroutineScope,
     @ApplicationContext private val context: Context,
 ) {
     private val _syncState = MutableStateFlow<SyncState>(SyncState.Idle)
     val syncState: StateFlow<SyncState> = _syncState.asStateFlow()
 
+    /** Live progress for the currently running sync; app-scoped, not screen-scoped. */
+    val syncProgress: StateFlow<SyncProgress?> get() = progressTracker.progress
+
     private var isSyncing = false
+    /** Set after an interrupted sync; forces a full page re-upload for that doc. */
+    private var repairDocId: String? = null
+    private var repairAction: String? = null
 
     fun isSyncConfigured(): Boolean = syncSettings.syncEnabled && localDriveIndex.hasValidFolder()
 
@@ -80,6 +87,38 @@ class SyncManager @Inject constructor(
     init {
         defaultSyncScheduler.setSyncCallback { performSync() }
         ensureDeviceRegistered()
+        recoverInterruptedSync()
+    }
+
+    /**
+     * A hard process kill skips [performSync]'s finally block, so the persisted
+     * in-progress marker stays set. Report the interrupted attempt and start one
+     * recovery sync once the folder/auth state has had a moment to load.
+     */
+    private fun recoverInterruptedSync() {
+        if (!syncSettings.syncAttemptInProgress) return
+        repairDocId = syncSettings.syncInFlightDocId
+        repairAction = syncSettings.syncInFlightAction
+        syncSettings.setSyncInFlight(null, null)
+        val attemptAt = syncSettings.lastSyncAttemptAt
+        syncSettings.finishSyncAttempt(
+            SyncOutcome.INTERRUPTED,
+            "The app stopped before the sync finished.",
+        )
+        _syncState.value = SyncState.Interrupted(attemptAt)
+        if (syncSettings.syncEnabled && localDriveIndex.hasValidFolder()) {
+            appScope.launch {
+                delay(RECOVERY_SYNC_DELAY_MS)
+                startSync()
+            }
+        }
+    }
+
+    /** A condition prevented the sync from running; surface the reason. */
+    private fun skipSync(reason: String) {
+        syncSettings.beginSyncAttempt()
+        syncSettings.finishSyncAttempt(SyncOutcome.SKIPPED, reason)
+        _syncState.value = SyncState.Skipped(reason)
     }
 
     private fun getDeviceName(): String {
@@ -107,10 +146,24 @@ class SyncManager @Inject constructor(
     suspend fun performSync(forceEvict: Boolean = false) {
         if (!syncSettings.syncEnabled) { Tracing.d(Category.DRIVE_API, TAG, "performSync: sync disabled"); return }
         val authState = driveAuthManager.authState.value
-        if (authState !is DriveAuthState.Connected) { Tracing.d(Category.DRIVE_API, TAG, "performSync: not connected (${authState::class.simpleName})"); return }
-        if (!driveConnectivityChecker.isNetworkAvailable()) { Tracing.d(Category.DRIVE_API, TAG, "performSync: no network"); return }
+        if (authState !is DriveAuthState.Connected) {
+            Tracing.d(Category.DRIVE_API, TAG, "performSync: not connected (${authState::class.simpleName})")
+            skipSync("Not signed in")
+            return
+        }
+        if (!driveConnectivityChecker.isNetworkAvailable()) {
+            Tracing.d(Category.DRIVE_API, TAG, "performSync: no network")
+            skipSync("No network connection")
+            return
+        }
         if (isSyncing) { Tracing.d(Category.DRIVE_API, TAG, "performSync: already syncing"); return }
-        if (!localDriveIndex.hasValidFolder()) { Tracing.d(Category.DRIVE_API, TAG, "performSync: no folder configured"); _syncState.value = SyncState.Error("No folder configured"); return }
+        if (!localDriveIndex.hasValidFolder()) {
+            Tracing.d(Category.DRIVE_API, TAG, "performSync: no folder configured")
+            val reason = "No folder configured"
+            syncSettings.finishSyncAttempt(SyncOutcome.FAILED, reason)
+            _syncState.value = SyncState.Error(reason)
+            return
+        }
 
         // Cache the persisted passphrase: a sync (e.g. from the background worker)
         // can run before any screen loads it, and encryption plus the verifier
@@ -118,13 +171,20 @@ class SyncManager @Inject constructor(
         cachePassphraseIfNeeded()
 
         Tracing.d(Category.DRIVE_API, TAG, "performSync: starting rootFolderId='${localDriveIndex.getRootFolderId()}'")
+        syncSettings.beginSyncAttempt()
+        var outcome = SyncOutcome.FAILED
+        var outcomeReason: String? = "Sync did not finish"
         isSyncing = true
         _syncState.value = SyncState.Syncing
+        progressTracker.startChecking()
         try {
             syncMutex.initialize()
             if (!syncMutex.acquire()) {
                 Tracing.d(Category.DRIVE_API, TAG, "performSync: mutex locked by another device")
-                _syncState.value = SyncState.Idle
+                outcome = SyncOutcome.SKIPPED
+                outcomeReason = "Another device is syncing"
+                syncSettings.finishSyncAttempt(SyncOutcome.SKIPPED, outcomeReason)
+                _syncState.value = SyncState.Skipped(outcomeReason)
                 return
             }
             var uploadFailure: String? = null
@@ -159,6 +219,9 @@ class SyncManager @Inject constructor(
 
                 val gatingError = applyGating(remoteDocs)
                 if (gatingError != null) {
+                    outcome = SyncOutcome.FAILED
+                    outcomeReason = gatingError
+                    syncSettings.finishSyncAttempt(SyncOutcome.FAILED, gatingError)
                     _syncState.value = SyncState.Error(gatingError)
                     throw SyncAborted()
                 }
@@ -191,18 +254,28 @@ class SyncManager @Inject constructor(
                 }
                 val failure = uploadFailure
                 if (failure != null) {
+                    outcome = SyncOutcome.FAILED
+                    outcomeReason = failure
+                    syncSettings.finishSyncAttempt(SyncOutcome.FAILED, failure)
                     _syncState.value = SyncState.Error(failure)
                     return@coroutineScope
                 }
-                syncSettings.lastSyncedAt = System.currentTimeMillis()
+                outcome = SyncOutcome.COMPLETED
+                outcomeReason = null
+                repairDocId = null
+                repairAction = null
+                syncSettings.finishSyncAttempt(SyncOutcome.COMPLETED)
                 _syncState.value = SyncState.Idle
                 Tracing.d(Category.DRIVE_API, TAG, "performSync: complete")
             }
         } catch (_: SyncAborted) {
-            // state already set by gating code, fall through
+            // outcome/reason already set by gating code, fall through
         } catch (e: Exception) {
             retryHandler.onFailure()
-            _syncState.value = SyncState.Error(e.message ?: "Sync failed")
+            outcome = SyncOutcome.FAILED
+            outcomeReason = e.message ?: "Sync failed"
+            syncSettings.finishSyncAttempt(SyncOutcome.FAILED, outcomeReason)
+            _syncState.value = SyncState.Error(outcomeReason ?: "Sync failed")
             Tracing.d(Category.DRIVE_API, TAG, "performSync: error ${e.message}")
         } finally {
             // A screen-scoped ViewModel can be destroyed while the sync is
@@ -214,6 +287,8 @@ class SyncManager @Inject constructor(
             } catch (e: Exception) {
                 Tracing.w(Category.DRIVE_API, TAG, "performSync: mutex release failed: ${e.message}")
             } finally {
+                syncSettings.finishSyncAttempt(outcome, outcomeReason)
+                progressTracker.clear()
                 isSyncing = false
             }
         }
@@ -337,6 +412,13 @@ class SyncManager @Inject constructor(
         onFailure: (String) -> Unit,
     ) {
         val currentCount = localDriveIndex.passphraseCount
+        val localIds = localDocs.map { it.id }.toSet()
+        val remoteOnlyDocs = remoteDocs.filter {
+            !it.isDeleted && it.docId !in excludeIds && it.docId !in localIds && it.metadata != null
+        }
+        val totalDocs = localDocs.count { it.id !in excludeIds } + remoteOnlyDocs.size
+        var completedDocs = 0
+        progressTracker.beginDocuments(totalDocs)
 
         for (local in localDocs) {
             if (local.id in excludeIds) {
@@ -374,9 +456,37 @@ class SyncManager @Inject constructor(
                 cloudOnly && pinned -> "pull"
                 else -> "noop"
             }
-            Tracing.d(Category.DRIVE_FILES, TAG, "reconcile: doc=${local.id} localV=$localVersion remoteV=${remote?.version} localC=$localCount remoteC=${remote?.passphrase} -> $action")
+            // After a hard kill the provider can still report an interrupted
+            // page as complete. Force a full page re-upload for the doc that
+            // was being transferred instead of trusting those lengths. Keep
+            // the recorded direction: an interrupted pull must still pull, and
+            // an interrupted re-encrypt must upload with the new key/count.
+            val effectiveAction = when {
+                repairDocId == null || local.id != repairDocId -> action
+                repairAction == "reEncrypt" -> "reEncrypt"
+                (repairAction == "push" || repairAction == "uploadNew") &&
+                    (action == "noop" || action == "push" || action == "uploadNew") &&
+                    remote != null && !cloudOnly -> "push"
+                else -> action
+            }
+            Tracing.d(Category.DRIVE_FILES, TAG, "reconcile: doc=${local.id} localV=$localVersion remoteV=${remote?.version} localC=$localCount remoteC=${remote?.passphrase} -> $effectiveAction")
 
-            val ok = when (action) {
+            val phase = when (effectiveAction) {
+                "pull" -> SyncPhase.DOWNLOADING
+                "uploadNew", "push", "reEncrypt" -> SyncPhase.UPLOADING
+                else -> SyncPhase.CHECKING
+            }
+            val verb = when (phase) {
+                SyncPhase.UPLOADING -> "Uploading"
+                SyncPhase.DOWNLOADING -> "Downloading"
+                else -> "Checking"
+            }
+            progressTracker.beginDoc(phase, completedDocs, totalDocs, "$verb ${local.name}")
+            if (effectiveAction != "noop") {
+                syncSettings.setSyncInFlight(local.id, effectiveAction)
+            }
+
+            val ok = when (effectiveAction) {
                 "uploadNew" -> try {
                     uploadEngine.uploadNewDocument(local.id)
                 } catch (e: Exception) {
@@ -384,7 +494,11 @@ class SyncManager @Inject constructor(
                     false
                 }
                 "push" -> try {
-                    uploadEngine.pushDocument(local.id, remote!!.passphrase)
+                    uploadEngine.pushDocument(
+                        local.id,
+                        remote!!.passphrase,
+                        forceAllPages = local.id == repairDocId,
+                    )
                 } catch (e: Exception) {
                     Tracing.e(Category.DRIVE_FILES, TAG, "reconcile: push threw for doc=${local.id}: ${e.message}")
                     false
@@ -411,11 +525,16 @@ class SyncManager @Inject constructor(
                 else -> true
             }
             if (!ok) {
-                Tracing.e(Category.DRIVE_FILES, TAG, "reconcile: $action failed for doc=${local.id}, aborting sync")
+                Tracing.e(Category.DRIVE_FILES, TAG, "reconcile: $effectiveAction failed for doc=${local.id}, aborting sync")
                 retryHandler.onFailure()
-                onFailure("$action failed for doc=${local.id}")
+                onFailure("$effectiveAction failed for doc=${local.id}")
                 return
             }
+            if (effectiveAction != "noop") {
+                syncSettings.setSyncInFlight(null, null)
+            }
+            completedDocs++
+            progressTracker.finishDoc(completedDocs, totalDocs)
         }
 
         for (remote in remoteDocs) {
@@ -428,6 +547,13 @@ class SyncManager @Inject constructor(
                 continue
             }
             Tracing.d(Category.DRIVE_FILES, TAG, "reconcile: remote-only doc=${remote.docId} v${remote.version} downloading")
+            progressTracker.beginDoc(
+                SyncPhase.DOWNLOADING,
+                completedDocs,
+                totalDocs,
+                "Downloading ${remote.metadata.name}",
+            )
+            syncSettings.setSyncInFlight(remote.docId, "pull")
             val ok = try {
                 downloadEngine.pullDocument(remote, remoteCache)
             } catch (e: Exception) {
@@ -440,7 +566,11 @@ class SyncManager @Inject constructor(
                 onFailure("Download failed for doc=${remote.docId}")
                 return
             }
+            syncSettings.setSyncInFlight(null, null)
+            completedDocs++
+            progressTracker.finishDoc(completedDocs, totalDocs)
         }
+        progressTracker.finishing(totalDocs)
     }
 
     private suspend fun refreshSafCache() {
@@ -465,5 +595,8 @@ class SyncManager @Inject constructor(
 private class SyncAborted : Exception()
 
 // Renewal cadence for the mutex lease during a long sync (matches the token's
-// stale-timeout budget in SyncMutex: 30s beats 300s by a wide margin).
+// stale-timeout budget in SyncMutex: 30s beats 180s by a wide margin).
 private const val HEARTBEAT_INTERVAL_MS = 30_000L
+
+/** Let the persisted folder/auth state settle before the automatic recovery sync. */
+private const val RECOVERY_SYNC_DELAY_MS = 2_000L

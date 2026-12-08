@@ -23,7 +23,7 @@ class TestRemoteAddPage:
         generate_and_push(emu_a.adb, "test-remote", pages=1)
         emu_a.open_app()
         emu_a.import_pdf("test-remote.pdf")
-        time.sleep(3)
+        assert emu_a.wait_for_local_doc("test-remote"), "test-remote import did not finish"
 
         sync_with_false_mutex_retry(emu_a, watcher_a)
 

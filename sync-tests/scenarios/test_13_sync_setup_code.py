@@ -27,7 +27,7 @@ class TestSyncSetupCode:
         generate_and_push(emu_a.adb, "setup-code", pages=1)
         emu_a.open_app()
         emu_a.import_pdf("setup-code.pdf")
-        time.sleep(3)
+        assert emu_a.wait_for_local_doc("setup-code"), "setup-code import did not finish"
         sync_with_false_mutex_retry(emu_a, watcher_a)
         assert_drive_verified(oracle, drive_finality=True)
 
@@ -55,34 +55,56 @@ class TestSyncSetupCode:
 
 
 def _open_share_and_read_code(emu) -> str:
-    emu.open_settings()
-    emu.d(text="Sync").click()
-    time.sleep(1)
-    share = emu.d(text="Share setup")
-    assert share.wait(timeout=10.0), "Share setup button not found"
-    share.click()
-    time.sleep(2)
+    enc.TestEncryption._open_sync_screen(emu)
+    assert emu.tap_text_by_bounds("Share setup", timeout=10.0), "Share setup button not found"
     # The Sync screen opens the share setup screen. Its own "Share setup"
     # button opens the QR/text code sheet.
-    assert emu.d(text="This Device").wait(timeout=10.0), "Share setup screen not shown"
-    share = emu.d(text="Share setup")
-    assert share.wait(timeout=10.0), "Share setup screen button not found"
-    share.click()
-    time.sleep(1)
-    code = emu.d(textStartsWith="picpocket-sync:")
-    assert code.wait(timeout=10.0), "Setup code not shown"
-    return code.get_text()
+    assert emu.hierarchy_contains("This Device", timeout=10.0), "Share setup screen not shown"
+    assert emu.tap_text_by_bounds("Share setup", timeout=10.0), (
+        "Share setup screen button not found"
+    )
+    code = emu.hierarchy_text_starting_with("picpocket-sync:", timeout=10.0)
+    assert code, "Setup code not shown"
+    return code
 
 
 def _apply_setup_code(emu, code: str) -> None:
-    emu.open_settings()
-    emu.d(text="Sync").click()
-    time.sleep(1)
-    entry = emu.d(text="Join existing setup")
-    assert entry.wait(timeout=10.0), "Join entry not found on B"
-    entry.click()
+    failures = []
+    for attempt in range(1, 3):
+        try:
+            if _try_apply_setup_code(emu, code):
+                logger.info("Applied setup code on %s (attempt %d)", emu.serial, attempt)
+                return
+        except Exception as exc:  # noqa: BLE001 - retry the whole join flow
+            logger.warning("Setup attempt %d failed on %s: %s", attempt, emu.serial, exc)
+        # Capture the real failure screen before _go_home walks back through
+        # Settings; the final home screen says nothing about why it failed.
+        failures.append(_visible_state(emu))
+        emu._go_home(timeout=10.0)
+    raise AssertionError(
+        f"Setup was not applied on {emu.serial}; last state={failures[-1]}"
+    )
+
+
+def _visible_state(emu) -> str:
+    try:
+        texts = [
+            tv.get_text()
+            for tv in emu.d(className="android.widget.TextView")
+            if tv.get_text()
+        ]
+    except Exception:  # noqa: BLE001 - diagnostics only
+        texts = []
+    return f"current={emu.d.app_current()} texts={texts}"
+
+
+def _try_apply_setup_code(emu, code: str) -> bool:
+    enc.TestEncryption._open_sync_screen(emu)
+    if not emu.tap_text_by_bounds("Join existing setup", timeout=10.0):
+        return False
     # Wait for the setup screen and its paste field to compose.
-    assert emu.d(text="Join existing sync").wait(timeout=10.0), "Sync setup screen not shown on B"
+    if not emu.hierarchy_contains("Join existing sync", timeout=10.0):
+        return False
     fields = None
     deadline = time.time() + 10.0
     while time.time() < deadline:
@@ -91,18 +113,30 @@ def _apply_setup_code(emu, code: str) -> None:
             fields = els
             break
         time.sleep(0.5)
-    assert fields and len(fields) >= 1, "Setup code field not found"
+    if not fields or len(fields) < 1:
+        return False
     fields[0].set_text(code)
-    apply_btn = emu.d(text="Apply")
-    assert apply_btn.wait(timeout=5.0), "Apply button not found"
-    apply_btn.click()
-    time.sleep(2)
+    if not emu.tap_text_by_bounds("Apply", timeout=5.0):
+        return False
 
     # Applying launches the SAF picker (pre-navigated to the shared folder);
     # the user still confirms the folder to grant access.
     emu.select_saf_folder("PicPocketTest")
-    allow = emu.d(text="ALLOW")
-    if allow.wait(timeout=5.0):
-        allow.click()
-        time.sleep(2)
-    logger.info("Applied setup code on %s", emu.serial)
+    # ALLOW is a system dialog and can appear late under full-suite load; when
+    # the grant is already held the picker returns directly to the app. Poll
+    # for either signal instead of spending a fixed wait on each.
+    # The setup screen's own title is "Sync setup", so the connected card is
+    # the only reliable sign the join was applied; only it has "Change setup".
+    deadline = time.time() + 60.0
+    allow_tapped = False
+    while time.time() < deadline:
+        if not allow_tapped and emu.tap_text_by_bounds("ALLOW", timeout=1.0):
+            # The button can stay in the next accessibility snapshot for a
+            # moment; only ever tap it once so the second tap cannot land on
+            # whatever is underneath the dismissed dialog.
+            allow_tapped = True
+            continue
+        if emu.hierarchy_contains("Change setup", timeout=1.0, kind="text", exact=True):
+            return True
+        time.sleep(0.5)
+    return False

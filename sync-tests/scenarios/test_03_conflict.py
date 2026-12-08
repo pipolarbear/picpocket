@@ -20,7 +20,7 @@ class TestLww:
         generate_and_push(emu_a.adb, "test-lww", pages=1)
         emu_a.open_app()
         emu_a.import_pdf("test-lww.pdf")
-        time.sleep(3)
+        assert emu_a.wait_for_local_doc("test-lww"), "test-lww import did not finish"
         sync_with_false_mutex_retry(emu_a, watcher_a)
 
         doc_prefix = oracle.wait_for_doc_folder()
@@ -55,9 +55,7 @@ class TestLww:
         )
 
         # The Sync screen no longer surfaces a conflict count for divergence.
-        emu_a.open_settings()
-        emu_a.d(text="Sync").click()
-        time.sleep(2)
-        assert not emu_a.d(textContains="Conflicts").exists, (
+        assert emu_a.open_sync_screen(), "Sync screen did not open"
+        assert not emu_a.hierarchy_contains("Conflicts", timeout=2.0), (
             "Conflict UI unexpectedly surfaced"
         )

@@ -30,6 +30,13 @@ class EncryptionManager @Inject constructor() {
     val isEncryptionEnabled: Boolean
         get() = cachedKey != null
 
+    /**
+     * Size of a stored remote file for [plainSize] bytes of local page data.
+     * Matches [encrypt]'s format: magic header + salt + IV + GCM ciphertext.
+     */
+    fun uploadedSize(plainSize: Long): Long =
+        plainSize + if (cachedKey != null) ENCRYPTED_OVERHEAD_BYTES else 0L
+
     fun setPassphrase(passphrase: String) {
         cachedPassphrase = if (passphrase.isBlank()) null else passphrase
         if (passphrase.isBlank()) {
@@ -123,5 +130,10 @@ class EncryptionManager @Inject constructor() {
         val result = ByteArray(32)
         generator.generateBytes(passphrase.toCharArray(), result)
         return result
+    }
+
+    companion object {
+        /** Magic header (4) + salt (16) + IV (12) + GCM tag (16). */
+        const val ENCRYPTED_OVERHEAD_BYTES = 4L + 16L + 12L + 16L
     }
 }

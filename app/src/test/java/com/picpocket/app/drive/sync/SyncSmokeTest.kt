@@ -54,6 +54,12 @@ class SyncSmokeTest {
         every { driveConnectivityChecker.isNetworkAvailable() } returns true
         every { syncSettings.syncEnabled } returns true
         every { syncSettings.lastSyncedAt = any() } returns Unit
+        every { syncSettings.syncAttemptInProgress } returns false
+        every { syncSettings.syncInFlightDocId } returns null
+        every { syncSettings.syncInFlightAction } returns null
+        every { syncSettings.setSyncInFlight(any(), any()) } returns Unit
+        every { syncSettings.beginSyncAttempt() } returns Unit
+        every { syncSettings.finishSyncAttempt(any(), any()) } returns Unit
         every { localDriveIndex.getLocalDeviceId() } returns "device-1"
         every { localDriveIndex.getRootFolderId() } returns ""
         every { localDriveIndex.getRootTreeUri() } returns ""
@@ -94,6 +100,7 @@ class SyncSmokeTest {
             syncMutex,
             mockk<LocalRetentionManager>(relaxed = true),
             contentPolicy,
+            SyncProgressTracker(),
             CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
             context,
         )

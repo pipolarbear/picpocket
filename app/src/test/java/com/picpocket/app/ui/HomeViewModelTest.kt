@@ -9,9 +9,12 @@ import com.picpocket.app.domain.export.FakePdfGenerator
 import com.picpocket.app.domain.render.PageRenderer
 import com.picpocket.app.domain.render.PageThumbCache
 import com.picpocket.app.domain.storage.FakeFolderWriter
+import com.picpocket.app.drive.SyncState
 import com.picpocket.app.drive.sync.SyncManager
 import com.picpocket.app.domain.workflow.model.TriggerEvent
+import io.mockk.every
 import io.mockk.mockk
+import kotlinx.coroutines.flow.MutableStateFlow
 import com.picpocket.app.domain.workflow.model.Workflow
 import com.picpocket.app.ui.components.MatchMode
 import com.picpocket.app.ui.screens.home.HomeViewModel
@@ -52,6 +55,9 @@ class HomeViewModelTest {
         workflowRepo = FakeWorkflowRepository()
         app = RuntimeEnvironment.getApplication() as Application
         pdf = FakePdfGenerator()
+        val syncManager = mockk<SyncManager>(relaxed = true)
+        every { syncManager.syncState } returns MutableStateFlow(SyncState.Idle)
+        every { syncManager.syncProgress } returns MutableStateFlow(null)
         viewModel = HomeViewModel(
             app,
             repo,
@@ -59,7 +65,7 @@ class HomeViewModelTest {
             FakeFolderWriter(),
             PageThumbCache(app, PageRenderer()),
             pdf,
-            mockk<SyncManager>(relaxed = true),
+            syncManager,
         )
     }
 

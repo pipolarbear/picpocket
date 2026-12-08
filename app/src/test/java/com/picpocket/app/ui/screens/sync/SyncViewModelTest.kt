@@ -58,6 +58,7 @@ class SyncViewModelTest {
     fun setUp() {
         every { driveAuthManager.authState } returns MutableStateFlow(DriveAuthState.Disconnected)
         every { syncManager.syncState } returns MutableStateFlow(SyncState.Idle)
+        every { syncManager.syncProgress } returns MutableStateFlow(null)
         every { syncSettings.syncEnabled } returns false
         every { localDriveIndex.hasValidFolder() } returns false
         every { localDriveIndex.getRootFolderName() } returns ""

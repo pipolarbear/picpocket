@@ -16,6 +16,8 @@ import com.picpocket.app.di.ApplicationScope
 import com.picpocket.app.domain.storage.FolderAccess
 import com.picpocket.app.drive.sync.LocalRetentionManager
 import com.picpocket.app.drive.sync.SyncManager
+import com.picpocket.app.drive.sync.SyncOutcome
+import com.picpocket.app.drive.sync.SyncProgress
 import com.picpocket.app.drive.sync.SyncSettings
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CoroutineScope
@@ -34,6 +36,10 @@ data class SyncUiState(
     val passphrase: String? = null,
     val passphraseVisible: Boolean = false,
     val lastSyncedAt: Long = 0L,
+    val lastSyncOutcome: SyncOutcome = SyncOutcome.NEVER,
+    val lastSyncReason: String? = null,
+    val lastSyncAttemptAt: Long = 0L,
+    val syncProgress: SyncProgress? = null,
     val trashCount: Int = 0,
     val removedByOthersCount: Int = 0,
     val encryptionEnabled: Boolean = false,
@@ -82,10 +88,17 @@ class SyncViewModel @Inject constructor(
                 _uiState.update { it.copy(syncState = state) }
                 if (state !is SyncState.Syncing) {
                     _uiState.update { it.copy(lastSyncedAt = syncSettings.lastSyncedAt) }
+                    refreshSyncOutcome()
                     refreshStorageSummary()
                 }
             }
         }
+        viewModelScope.launch {
+            syncManager.syncProgress.collect { progress ->
+                _uiState.update { it.copy(syncProgress = progress) }
+            }
+        }
+        refreshSyncOutcome()
         val savedPassphrase = passphraseStore.getPassphrase()
         if (!savedPassphrase.isNullOrBlank()) {
             encryptionManager.setPassphrase(savedPassphrase)
@@ -122,7 +135,18 @@ class SyncViewModel @Inject constructor(
                 retentionDays = syncSettings.localRetentionDays,
             )
         }
+        refreshSyncOutcome()
         refreshStorageSummary()
+    }
+
+    private fun refreshSyncOutcome() {
+        _uiState.update {
+            it.copy(
+                lastSyncOutcome = syncSettings.lastSyncOutcome,
+                lastSyncReason = syncSettings.lastSyncReason,
+                lastSyncAttemptAt = syncSettings.lastSyncAttemptAt,
+            )
+        }
     }
 
     fun togglePassphraseVisibility() {

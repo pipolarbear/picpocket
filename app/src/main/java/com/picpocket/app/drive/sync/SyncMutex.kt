@@ -3,8 +3,11 @@ package com.picpocket.app.drive.sync
 import android.content.Context
 import android.net.Uri
 import androidx.documentfile.provider.DocumentFile
+import com.picpocket.app.debug.Category
+import com.picpocket.app.debug.Tracing
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -22,10 +25,15 @@ import javax.inject.Singleton
 // when its own cached listing was stale and never showed the existing
 // directory. A non-null createDirectory therefore proves we are the sole
 // creator, and the lock stays ours until we delete it. No re-checking needed.
+private const val TAG = "SyncMutex"
 private const val LOCK_DIR = ".sync-lock"
 private const val TOKEN_FILE = "lock.json"
 private const val HEARTBEAT_INTERVAL_MS = 30_000L
-private const val STALE_TIMEOUT_MS = 300_000L
+// A killed process stops heartbeating; other devices can take over after six
+// missed beats instead of waiting five minutes.
+private const val STALE_TIMEOUT_MS = 180_000L
+private const val RELEASE_ATTEMPTS = 3
+private const val RELEASE_RETRY_DELAY_MS = 500L
 
 @Serializable
 data class LockData(
@@ -44,6 +52,11 @@ class SyncMutex @Inject constructor(
     private var treeUri: String = ""
     private var deviceId: String = ""
     private var claimToken: String = ""
+    // Handles returned by createDirectory/createFile. Using these in heartbeat
+    // and release avoids re-finding the lock by name through a stale provider
+    // listing after a long sync.
+    private var lockDir: DocumentFile? = null
+    private var tokenFile: DocumentFile? = null
 
     suspend fun initialize() {
         treeUri = localDriveIndex.getRootTreeUri()
@@ -51,6 +64,9 @@ class SyncMutex @Inject constructor(
     }
 
     suspend fun acquire(): Boolean = withContext(Dispatchers.IO) {
+        lockDir = null
+        tokenFile = null
+        claimToken = ""
         if (treeUri.isBlank()) return@withContext false
         if (deviceId.isBlank()) return@withContext false
 
@@ -89,15 +105,35 @@ class SyncMutex @Inject constructor(
         // means we won the lock outright.
         val dir = root.createDirectory(LOCK_DIR) ?: return@withContext false
 
-        val file = dir.createFile("application/json", TOKEN_FILE) ?: return@withContext false
-        context.contentResolver.openOutputStream(file.uri)?.use {
+        val file = dir.createFile("application/json", TOKEN_FILE)
+        if (file == null) {
+            deleteLockDir(dir)
+            claimToken = ""
+            return@withContext false
+        }
+        val wrote = context.contentResolver.openOutputStream(file.uri)?.use {
             it.write(json.encodeToString(lock).toByteArray(Charsets.UTF_8))
-        } ?: return@withContext false
+        } != null
+        if (!wrote) {
+            deleteLockDir(dir, file)
+            claimToken = ""
+            return@withContext false
+        }
 
         // We are the only writer inside this directory, so a read-back that
         // shows our token is guaranteed to keep showing it until we release.
         val verification = readLockData(dir)
-        verification != null && verification.lockedBy == deviceId && verification.claimToken == claimToken
+        if (verification != null && verification.lockedBy == deviceId &&
+            verification.claimToken == claimToken
+        ) {
+            lockDir = dir
+            tokenFile = file
+            true
+        } else {
+            deleteLockDir(dir, file)
+            claimToken = ""
+            false
+        }
     }
 
     private fun refreshRoot(root: DocumentFile) {
@@ -109,12 +145,14 @@ class SyncMutex @Inject constructor(
     suspend fun heartbeat() {
         if (treeUri.isBlank() || deviceId.isBlank() || claimToken.isBlank()) return
         withContext(Dispatchers.IO) {
-            val root = DocumentFile.fromTreeUri(context, Uri.parse(treeUri)) ?: return@withContext
-            val dir = root.findFile(LOCK_DIR) ?: return@withContext
-            val data = readLockData(dir) ?: return@withContext
+            val file = tokenFile ?: run {
+                val root = DocumentFile.fromTreeUri(context, Uri.parse(treeUri))
+                    ?: return@withContext
+                root.findFile(LOCK_DIR)?.findFile(TOKEN_FILE)
+            } ?: return@withContext
+            val data = readLockDataFile(file) ?: return@withContext
             if (data.lockedBy != deviceId || data.claimToken != claimToken) return@withContext
             val updated = data.copy(heartbeat = System.currentTimeMillis())
-            val file = dir.findFile(TOKEN_FILE) ?: return@withContext
             context.contentResolver.openOutputStream(file.uri)?.use {
                 it.write(json.encodeToString(updated).toByteArray(Charsets.UTF_8))
             }
@@ -124,22 +162,38 @@ class SyncMutex @Inject constructor(
     suspend fun release() {
         if (treeUri.isBlank()) return
         withContext(Dispatchers.IO) {
-            val root = DocumentFile.fromTreeUri(context, Uri.parse(treeUri)) ?: return@withContext
-            // The listing may still show the pre-lock state; refresh before
-            // looking the lock up so we actually delete the directory we made.
-            refreshRoot(root)
-            val dir = root.findFile(LOCK_DIR) ?: return@withContext
-            val data = readLockData(dir)
-            if (data != null && data.lockedBy == deviceId && data.claimToken == claimToken) {
-                deleteLockDir(dir)
+            val dir = lockDir
+            val file = tokenFile
+            if (dir != null && file != null) {
+                val data = readLockDataFile(file)
+                if (data == null || (data.lockedBy == deviceId && data.claimToken == claimToken)) {
+                    deleteLockDir(dir, file)
+                }
+            } else {
+                val root = DocumentFile.fromTreeUri(context, Uri.parse(treeUri))
+                    ?: return@withContext
+                // The listing may still show the pre-lock state; refresh before
+                // looking the lock up so we actually delete the directory we made.
+                refreshRoot(root)
+                val found = root.findFile(LOCK_DIR) ?: return@withContext
+                val data = readLockData(found)
+                if (data != null && data.lockedBy == deviceId && data.claimToken == claimToken) {
+                    deleteLockDir(found)
+                }
             }
+            lockDir = null
+            tokenFile = null
+            claimToken = ""
         }
     }
 
-    private fun readLockData(dir: DocumentFile): LockData? {
-        val file = dir.findFile(TOKEN_FILE) ?: return null
-        if (!file.exists()) return null
-        val bytes = context.contentResolver.openInputStream(file.uri)?.use { it.readBytes() } ?: return null
+    private fun readLockData(dir: DocumentFile): LockData? =
+        readLockDataFile(dir.findFile(TOKEN_FILE))
+
+    private fun readLockDataFile(file: DocumentFile?): LockData? {
+        if (file == null || !file.exists()) return null
+        val bytes = context.contentResolver.openInputStream(file.uri)?.use { it.readBytes() }
+            ?: return null
         return try {
             json.decodeFromString(String(bytes, Charsets.UTF_8))
         } catch (_: Exception) {
@@ -147,15 +201,26 @@ class SyncMutex @Inject constructor(
         }
     }
 
-    private fun deleteLockDir(dir: DocumentFile) {
-        val token = dir.findFile(TOKEN_FILE)
-        if (token != null) {
+    private suspend fun deleteLockDir(dir: DocumentFile, token: DocumentFile? = null) {
+        val file = token ?: dir.findFile(TOKEN_FILE)
+        repeat(RELEASE_ATTEMPTS) { attempt ->
             try {
-                token.delete()
+                if (file?.exists() == true) file.delete()
             } catch (_: Exception) {}
+            try {
+                dir.delete()
+            } catch (_: Exception) {}
+            val stillThere = try {
+                dir.exists()
+            } catch (_: Exception) {
+                false
+            }
+            if (!stillThere) return
+            if (attempt < RELEASE_ATTEMPTS - 1) delay(RELEASE_RETRY_DELAY_MS)
         }
-        try {
-            dir.delete()
-        } catch (_: Exception) {}
+        Tracing.w(
+            Category.DRIVE_API, TAG,
+            "mutex release: lock still visible after $RELEASE_ATTEMPTS attempts",
+        )
     }
 }

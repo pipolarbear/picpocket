@@ -43,7 +43,7 @@ class TestLocalRetention:
     def test_auto_evict_pin_stash_and_download_on_open(self, emu_a, watcher_a, oracle):
         generate_and_push(emu_a.adb, "retention", pages=1)
         emu_a.import_pdf("retention.pdf")
-        time.sleep(3)
+        assert emu_a.wait_for_local_doc("retention"), "retention import did not finish"
         sync_with_false_mutex_retry(emu_a, watcher_a)
         assert_drive_verified(oracle, drive_finality=True)
         # The import navigates into the document; leave it so the document is
@@ -68,7 +68,9 @@ class TestLocalRetention:
         assert _wait_for_description(emu_a, "Cloud only"), "Cloud badge missing on home card"
 
         # Opening the cloud-only document downloads the latest content.
-        emu_a.d(text=name).click()
+        assert emu_a.tap_text_by_bounds(name, timeout=10.0), (
+            f"Document {name!r} not found on the home list"
+        )
         assert emu_a.page_file_exists(doc_id, page, timeout=90.0), (
             "Opening a cloud-only document did not download its page"
         )
@@ -96,7 +98,9 @@ class TestLocalRetention:
                 "Cloud badge missing after stash; "
                 + self._state_dump(emu_a, doc_id, name, pid_before)
             )
-        emu_a.d(text=name).click()
+        assert emu_a.tap_text_by_bounds(name, timeout=10.0), (
+            f"Document {name!r} not found on the home list"
+        )
         assert emu_a.page_file_exists(doc_id, page, timeout=90.0), (
             "STASHED document did not re-download on open"
         )

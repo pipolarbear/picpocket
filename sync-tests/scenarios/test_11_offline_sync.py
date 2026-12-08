@@ -13,10 +13,10 @@ logger = logging.getLogger(__name__)
 class TestOfflineSync:
     """A sync with no connectivity must be skipped, not crash or lose data.
 
-    The app's connectivity check returns false while the radio is down, so the
-    sync aborts immediately with "performSync: no network". The imported doc
-    must remain intact locally, and a sync after connectivity returns must
-    upload it normally.
+    Offline means what the app's ConnectivityManager sees: no active default
+    network (airplane mode), not merely a broken ICMP route. The sync aborts
+    immediately with "performSync: no network". The imported doc must remain
+    intact locally, and a sync after connectivity returns must upload it.
     """
 
     @pytest.fixture(autouse=True)
@@ -28,14 +28,16 @@ class TestOfflineSync:
         generate_and_push(emu_a.adb, "test-offline", pages=1)
         emu_a.open_app()
         emu_a.import_pdf("test-offline.pdf")
-        time.sleep(3)
+        assert emu_a.wait_for_local_doc("test-offline"), "test-offline import did not finish"
 
-        # Drop the data path (wifi is already disabled by _stabilize_network;
-        # eth0/cellular is the only route to 10.0.2.2:8080).
-        emu_a.adb.shell("svc data disable", timeout=15)
-        time.sleep(6)
-
+        # Offline must mean what the app's ConnectivityManager sees: no active
+        # default network. `svc data disable` alone can leave an active network
+        # with INTERNET while breaking only the ICMP route.
         try:
+            emu_a.set_app_network(False)
+            assert emu_a.is_app_network_offline(), "App did not see the network go down"
+
+            watcher_a.device.logcat_clear()
             emu_a.trigger_sync()
             watcher_a.wait_for_pattern(NO_NETWORK, timeout=60.0)
 
@@ -61,10 +63,12 @@ class TestOfflineSync:
                 len(page_filenames), doc_id, emu_a.serial,
             )
         finally:
-            emu_a.adb.shell("svc data enable", timeout=15)
+            emu_a.set_app_network(True)
 
         # Connectivity returns; the same doc now uploads.
-        time.sleep(8)
+        assert not emu_a.is_app_network_offline(), (
+            "App still sees no network after restore"
+        )
         sync_with_false_mutex_retry(emu_a, watcher_a)
         assert_drive_verified(oracle, drive_finality=True)
         emu_a._go_home(timeout=10.0)

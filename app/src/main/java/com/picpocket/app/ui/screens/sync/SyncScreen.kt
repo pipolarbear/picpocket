@@ -35,6 +35,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -61,6 +62,8 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.picpocket.app.drive.SyncState
+import com.picpocket.app.drive.sync.SyncOutcome
+import com.picpocket.app.drive.sync.SyncProgress
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -184,6 +187,11 @@ fun SyncScreen(
                         onTogglePassphrase = viewModel::togglePassphraseVisibility,
                     )
 
+                    if (state.syncState is SyncState.Syncing || state.syncProgress != null) {
+                        Spacer(Modifier.height(16.dp))
+                        SyncProgressCard(state.syncProgress)
+                    }
+
                     Spacer(Modifier.height(16.dp))
 
                     Card(modifier = Modifier.fillMaxWidth()) {
@@ -244,13 +252,26 @@ fun SyncScreen(
                                     Text("Disconnect")
                                 }
                             }
-                            if (state.syncState is SyncState.Error) {
-                                Text(
-                                    text = (state.syncState as SyncState.Error).message,
+                            when (val syncState = state.syncState) {
+                                is SyncState.Error -> Text(
+                                    text = syncState.message,
                                     color = MaterialTheme.colorScheme.error,
                                     style = MaterialTheme.typography.bodySmall,
                                     modifier = Modifier.padding(top = 4.dp),
                                 )
+                                is SyncState.Skipped -> Text(
+                                    text = syncState.reason,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    modifier = Modifier.padding(top = 4.dp),
+                                )
+                                is SyncState.Interrupted -> Text(
+                                    text = "The last sync was interrupted. Tap Sync Now to retry.",
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    modifier = Modifier.padding(top = 4.dp),
+                                )
+                                else -> Unit
                             }
                         }
                     }
@@ -553,6 +574,8 @@ private fun SyncSetupStatusCard(
                 }
             }
             StatusRow("Last synced", formatLastSync(state.lastSyncedAt))
+            StatusRow("Last result", syncOutcomeLabel(state))
+            StatusRow("Last attempt", formatLastSync(state.lastSyncAttemptAt))
             Spacer(Modifier.height(8.dp))
             Row {
                 OutlinedButton(onClick = onShare) { Text("Share setup") }
@@ -576,6 +599,54 @@ private fun StatusRow(label: String, value: String) {
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Text(value, style = MaterialTheme.typography.bodyMedium, maxLines = 1)
+    }
+}
+
+private fun syncOutcomeLabel(state: SyncUiState): String {
+    return when (val active = state.syncState) {
+        is SyncState.Skipped -> "Skipped — ${active.reason}"
+        is SyncState.Error -> "Failed — ${active.message}"
+        is SyncState.Interrupted -> "Interrupted — the app stopped before the sync finished."
+        is SyncState.Syncing -> "In progress"
+        is SyncState.Idle -> when (state.lastSyncOutcome) {
+            SyncOutcome.NEVER -> "Not synced yet"
+            SyncOutcome.RUNNING -> "Did not finish"
+            SyncOutcome.COMPLETED -> "Completed"
+            SyncOutcome.FAILED -> "Failed — ${state.lastSyncReason ?: "unknown error"}"
+            SyncOutcome.SKIPPED -> "Skipped — ${state.lastSyncReason ?: "not run"}"
+            SyncOutcome.INTERRUPTED ->
+                "Interrupted — ${state.lastSyncReason ?: "the app stopped"}"
+        }
+    }
+}
+
+@Composable
+private fun SyncProgressCard(progress: SyncProgress?) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Text(
+                progress?.detail ?: "Syncing…",
+                style = MaterialTheme.typography.titleSmall,
+            )
+            Spacer(Modifier.height(8.dp))
+            val fraction = progress?.fraction
+            if (fraction != null) {
+                LinearProgressIndicator(
+                    progress = { fraction },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            } else {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
+            if (progress != null && progress.pageTotal > 0) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "${progress.pageDone} of ${progress.pageTotal} pages",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
     }
 }
 

@@ -29,7 +29,7 @@ class TestNoopResync:
         generate_and_push(emu_a.adb, "test-noop", pages=1)
         emu_a.open_app()
         emu_a.import_pdf("test-noop.pdf")
-        time.sleep(3)
+        assert emu_a.wait_for_local_doc("test-noop"), "test-noop import did not finish"
         sync_with_false_mutex_retry(emu_a, watcher_a)
 
         doc_prefix = oracle.wait_for_doc_folder()

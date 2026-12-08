@@ -69,6 +69,12 @@ class SyncManagerTest {
         every { driveConnectivityChecker.isNetworkAvailable() } returns true
         every { syncSettings.syncEnabled } returns true
         every { syncSettings.lastSyncedAt = any() } returns Unit
+        every { syncSettings.syncAttemptInProgress } returns false
+        every { syncSettings.syncInFlightDocId } returns null
+        every { syncSettings.syncInFlightAction } returns null
+        every { syncSettings.setSyncInFlight(any(), any()) } returns Unit
+        every { syncSettings.beginSyncAttempt() } returns Unit
+        every { syncSettings.finishSyncAttempt(any(), any()) } returns Unit
         every { localDriveIndex.getLocalDeviceId() } returns "device-1"
         every { localDriveIndex.getRootFolderId() } returns ""
         every { localDriveIndex.getRootTreeUri() } returns ""
@@ -113,6 +119,7 @@ class SyncManagerTest {
             syncMutex,
             retentionManager,
             contentPolicy,
+            SyncProgressTracker(),
             appScope,
             context,
         )
@@ -138,17 +145,17 @@ class SyncManagerTest {
     )
 
     @Test
-    fun `sync returns idle when not connected`() = runTest {
+    fun `sync is skipped when not connected`() = runTest {
         every { driveAuthManager.authState } returns MutableStateFlow(DriveAuthState.Disconnected)
         syncManager.performSync()
-        assertEquals(SyncState.Idle, syncManager.syncState.value)
+        assertEquals(SyncState.Skipped("Not signed in"), syncManager.syncState.value)
     }
 
     @Test
-    fun `sync returns idle when network unavailable`() = runTest {
+    fun `sync is skipped when network unavailable`() = runTest {
         every { driveConnectivityChecker.isNetworkAvailable() } returns false
         syncManager.performSync()
-        assertEquals(SyncState.Idle, syncManager.syncState.value)
+        assertEquals(SyncState.Skipped("No network connection"), syncManager.syncState.value)
     }
 
     @Test
@@ -301,7 +308,7 @@ class SyncManagerTest {
 
         syncManager.performSync()
 
-        assertEquals(SyncState.Idle, syncManager.syncState.value)
+        assertEquals(SyncState.Skipped("Another device is syncing"), syncManager.syncState.value)
         coVerify { syncMutex.release() }
     }
 
