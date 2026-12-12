@@ -76,6 +76,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -99,12 +100,16 @@ import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.picpocket.app.data.model.Document
 import com.picpocket.app.data.model.LocalContentPolicy
 import com.picpocket.app.data.model.Tag
 import com.picpocket.app.drive.SyncState
 import com.picpocket.app.drive.sync.SyncProgress
 import com.picpocket.app.domain.export.PageSize
+import com.picpocket.app.domain.workflow.model.FolderAccessFix
 import com.picpocket.app.R
 import com.picpocket.app.ui.components.MatchMode
 import com.picpocket.app.ui.components.ShareOptionsSheet
@@ -126,6 +131,15 @@ fun HomeScreen(
     viewModel: HomeViewModel = hiltViewModel(),
 ) {
     val state by viewModel.uiState.collectAsState()
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) viewModel.refreshFolderAccess()
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     var showSortMenu by remember { mutableStateOf(false) }
     val context = LocalContext.current
@@ -420,6 +434,14 @@ fun HomeScreen(
                         }
                     }
                 }
+            }
+
+            if (state.folderAccessIssues.isNotEmpty()) {
+                FolderAccessBanner(
+                    issues = state.folderAccessIssues,
+                    onFix = viewModel::requestRepair,
+                    onViewAll = onWorkflowsClick,
+                )
             }
 
             if (state.deferredCount > 0) {
@@ -754,6 +776,56 @@ fun HomeScreen(
                 }
             },
         )
+    }
+}
+
+@Composable
+private fun FolderAccessBanner(
+    issues: List<FolderAccessFix>,
+    onFix: (FolderAccessFix) -> Unit,
+    onViewAll: () -> Unit,
+) {
+    val first = issues.first()
+    val extra = issues.size - 1
+    Card(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.errorContainer,
+        ),
+    ) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp)) {
+            Text(
+                "Folder access needed",
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+            )
+            Text(
+                "\"${first.workflowName}\" can't save to \"${first.folderName}\"" +
+                    if (extra > 0) " and $extra more" else "",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.8f),
+            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TextButton(
+                    onClick = { onFix(first) },
+                    colors = ButtonDefaults.textButtonColors(
+                        contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                    ),
+                ) {
+                    Text("Fix access")
+                }
+                if (extra > 0) {
+                    TextButton(
+                        onClick = onViewAll,
+                        colors = ButtonDefaults.textButtonColors(
+                            contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                        ),
+                    ) {
+                        Text("View all")
+                    }
+                }
+            }
+        }
     }
 }
 

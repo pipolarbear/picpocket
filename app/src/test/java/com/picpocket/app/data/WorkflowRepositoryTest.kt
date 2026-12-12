@@ -114,6 +114,16 @@ class WorkflowRepositoryTest {
     }
 
     @Test
+    fun `enqueueDeferred does not duplicate the same document`() = runTest {
+        val id = repo.save(workflow("queued"))
+        val saved = repo.get(id)!!
+        repo.enqueueDeferred(saved, TriggerEvent.DOC_CREATED, "doc-1", "Receipt")
+        repo.enqueueDeferred(saved, TriggerEvent.DOC_CREATED, "doc-1", "Receipt")
+
+        assertEquals(1, repo.listDeferred().size)
+    }
+
+    @Test
     fun `removeDeferred clears one queued run`() = runTest {
         val id = repo.save(workflow())
         val saved = repo.get(id)!!

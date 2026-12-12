@@ -55,8 +55,13 @@ class SyncSmokeTest {
         every { syncSettings.syncEnabled } returns true
         every { syncSettings.lastSyncedAt = any() } returns Unit
         every { syncSettings.syncAttemptInProgress } returns false
+        every { syncSettings.lastSyncAttemptAt } returns 0L
         every { syncSettings.syncInFlightDocId } returns null
         every { syncSettings.syncInFlightAction } returns null
+        every { syncSettings.repairDocId } returns null
+        every { syncSettings.repairAction } returns null
+        every { syncSettings.setRepair(any(), any()) } returns Unit
+        every { syncSettings.clearRepair() } returns Unit
         every { syncSettings.setSyncInFlight(any(), any()) } returns Unit
         every { syncSettings.beginSyncAttempt() } returns Unit
         every { syncSettings.finishSyncAttempt(any(), any()) } returns Unit
@@ -66,6 +71,7 @@ class SyncSmokeTest {
         every { localDriveIndex.hasValidFolder() } returns true
         every { localDriveIndex.passphraseCount } returns 0
         every { defaultSyncScheduler.setSyncCallback(any()) } returns Unit
+        every { retryHandler.reset() } returns Unit
         coEvery { retryHandler.waitBeforeRetry() } returns Unit
         coEvery { retryHandler.onSuccess() } returns Unit
         coEvery { retryHandler.onFailure() } returns Unit

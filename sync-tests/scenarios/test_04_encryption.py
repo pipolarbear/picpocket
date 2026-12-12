@@ -37,11 +37,17 @@ class TestEncryption:
         sync_with_false_mutex_retry(emu_a, watcher_a)
         assert_drive_verified(oracle, drive_finality=True)
 
-        self._enable_encryption(emu_a, "test-passphrase-123")
-        # Enabling encryption launches a sync inside the SyncViewModel scope;
-        # triggering another one would navigate home and cancel it ("Job was
-        # cancelled"), so wait without re-triggering.
-        sync_with_false_mutex_retry(emu_a, watcher_a, trigger=False, timeout=150.0)
+        # The app's provider-side write verification can succeed before the
+        # Nextcloud client flushes the WebDAV PUT. Wait for the server's own
+        # access-log acknowledgment before reading the registry.
+        since = time.time()
+        with oracle.watch_write("/PicPocketTest/devices.json", since=since) as registry_write:
+            self._enable_encryption(emu_a, "test-passphrase-123")
+            # Enabling encryption launches a sync inside the SyncViewModel scope;
+            # triggering another one would navigate home and cancel it ("Job was
+            # cancelled"), so wait without re-triggering.
+            sync_with_false_mutex_retry(emu_a, watcher_a, trigger=False, timeout=150.0)
+            registry_write.wait(timeout=60.0)
 
         # The shared registry must now report the Drive as encrypted.
         reg = json.loads(oracle.get_file_content("/PicPocketTest/devices.json"))

@@ -187,7 +187,7 @@ EXPECTED_COUNTS = {
     "instrumented": None,  # parsed from JUnit XML after the batch run
     "infra": None,         # collected with pytest --collect-only
     "saf": 4,
-    "scenario": 15 + 5 + 1,  # parallel workers (9 + 6) + serial phase (5) + setup-code join
+    "scenario": 16 + 5 + 1,  # parallel workers (10 + 6) + serial phase (5) + setup-code join
 }
 
 TIERS = {

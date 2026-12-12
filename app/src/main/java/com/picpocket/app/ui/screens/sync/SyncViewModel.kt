@@ -33,6 +33,8 @@ data class SyncUiState(
     val syncEnabled: Boolean = false,
     val syncState: SyncState = SyncState.Idle,
     val folderName: String = "",
+    /** The current sync folder tree URI, for pre-navigating the renewal picker. */
+    val folderUri: String = "",
     val passphrase: String? = null,
     val passphraseVisible: Boolean = false,
     val lastSyncedAt: Long = 0L,
@@ -112,6 +114,7 @@ class SyncViewModel @Inject constructor(
                 it.copy(
                     connectionState = ConnectionState.Disconnected,
                     folderName = "",
+                    folderUri = "",
                     passphrase = null,
                     passphraseVisible = false,
                     lastSyncedAt = 0L,
@@ -126,6 +129,7 @@ class SyncViewModel @Inject constructor(
             it.copy(
                 connectionState = ConnectionState.Connected,
                 folderName = localDriveIndex.getRootFolderName(),
+                folderUri = localDriveIndex.getRootTreeUri(),
                 passphrase = passphrase,
                 lastSyncedAt = syncSettings.lastSyncedAt,
                 syncEnabled = syncSettings.syncEnabled,

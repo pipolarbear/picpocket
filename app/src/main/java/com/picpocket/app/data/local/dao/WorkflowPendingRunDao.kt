@@ -15,6 +15,12 @@ interface WorkflowPendingRunDao {
     @Query("SELECT * FROM workflow_pending_runs ORDER BY createdAt ASC")
     suspend fun getAll(): List<WorkflowPendingRunEntity>
 
+    @Query(
+        "SELECT COUNT(*) FROM workflow_pending_runs " +
+            "WHERE workflowId = :workflowId AND documentId = :documentId",
+    )
+    suspend fun countFor(workflowId: Long, documentId: String): Int
+
     @Query("SELECT COUNT(*) FROM workflow_pending_runs")
     fun observeCount(): Flow<Int>
 

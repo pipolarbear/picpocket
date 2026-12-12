@@ -87,6 +87,8 @@ class SyncManager @Inject constructor(
     init {
         defaultSyncScheduler.setSyncCallback { performSync() }
         ensureDeviceRegistered()
+        repairDocId = syncSettings.repairDocId
+        repairAction = syncSettings.repairAction
         recoverInterruptedSync()
     }
 
@@ -97,8 +99,15 @@ class SyncManager @Inject constructor(
      */
     private fun recoverInterruptedSync() {
         if (!syncSettings.syncAttemptInProgress) return
-        repairDocId = syncSettings.syncInFlightDocId
-        repairAction = syncSettings.syncInFlightAction
+        val inFlightDoc = syncSettings.syncInFlightDocId
+        val inFlightAction = syncSettings.syncInFlightAction
+        if (inFlightDoc != null) {
+            repairDocId = inFlightDoc
+            repairAction = inFlightAction
+            // Persist the repair separately: clearing the in-flight journal
+            // must not lose the force-upload context if this recovery dies too.
+            syncSettings.setRepair(inFlightDoc, inFlightAction)
+        }
         syncSettings.setSyncInFlight(null, null)
         val attemptAt = syncSettings.lastSyncAttemptAt
         syncSettings.finishSyncAttempt(
@@ -533,6 +542,7 @@ class SyncManager @Inject constructor(
             if (effectiveAction != "noop") {
                 syncSettings.setSyncInFlight(null, null)
             }
+            clearRepairIf(local.id)
             completedDocs++
             progressTracker.finishDoc(completedDocs, totalDocs)
         }
@@ -567,10 +577,28 @@ class SyncManager @Inject constructor(
                 return
             }
             syncSettings.setSyncInFlight(null, null)
+            clearRepairIf(remote.docId)
             completedDocs++
             progressTracker.finishDoc(completedDocs, totalDocs)
         }
+        val repairId = repairDocId
+        if (repairId != null &&
+            localDocs.none { it.id == repairId } &&
+            remoteDocs.none { it.docId == repairId }
+        ) {
+            // The document vanished while its repair was pending; nothing to fix.
+            syncSettings.clearRepair()
+            repairDocId = null
+            repairAction = null
+        }
         progressTracker.finishing(totalDocs)
+    }
+
+    private fun clearRepairIf(docId: String) {
+        if (docId != repairDocId) return
+        syncSettings.clearRepair()
+        repairDocId = null
+        repairAction = null
     }
 
     private suspend fun refreshSafCache() {

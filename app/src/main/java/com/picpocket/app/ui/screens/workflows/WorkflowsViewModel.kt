@@ -3,6 +3,9 @@ package com.picpocket.app.ui.screens.workflows
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.picpocket.app.data.repository.WorkflowRepository
+import com.picpocket.app.data.workflow.FolderAccessRepairBus
+import com.picpocket.app.domain.workflow.FolderAccessRepair
+import com.picpocket.app.domain.workflow.model.FolderAccessFix
 import com.picpocket.app.domain.workflow.model.Workflow
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -18,6 +21,8 @@ data class WorkflowsUiState(
     val editorWorkflowId: Long? = null,
     /** Runs waiting for a network connection. */
     val deferredCount: Int = 0,
+    /** Save steps whose Android folder permission was lost. */
+    val missingFolderGrants: List<FolderAccessFix> = emptyList(),
     /** Set when the user tapped delete but has not confirmed yet. */
     val pendingDelete: Workflow? = null,
     /** A workflow just deleted, offered for undo. */
@@ -28,6 +33,8 @@ data class WorkflowsUiState(
 @HiltViewModel
 class WorkflowsViewModel @Inject constructor(
     private val workflowRepository: WorkflowRepository,
+    private val folderRepair: FolderAccessRepair,
+    private val repairBus: FolderAccessRepairBus,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(WorkflowsUiState())
@@ -36,7 +43,14 @@ class WorkflowsViewModel @Inject constructor(
     init {
         viewModelScope.launch {
             workflowRepository.observeWorkflows().collect { workflows ->
-                _uiState.update { it.copy(workflows = workflows) }
+                _uiState.update {
+                    it.copy(
+                        workflows = workflows,
+                        missingFolderGrants = workflows
+                            .filter(Workflow::enabled)
+                            .flatMap(folderRepair::missingGrants),
+                    )
+                }
             }
         }
         viewModelScope.launch {
@@ -91,4 +105,19 @@ class WorkflowsViewModel @Inject constructor(
     fun setEnabled(id: Long, enabled: Boolean) {
         viewModelScope.launch { workflowRepository.setEnabled(id, enabled) }
     }
+
+    /** Re-checks grants, e.g. when returning from the folder picker. */
+    fun refreshFolderGrants() {
+        val workflows = _uiState.value.workflows
+        _uiState.update {
+            it.copy(
+                missingFolderGrants = workflows
+                    .filter(Workflow::enabled)
+                    .flatMap(folderRepair::missingGrants),
+            )
+        }
+    }
+
+    /** Asks the global repair host to open the folder picker for this step. */
+    fun requestRepair(fix: FolderAccessFix) = repairBus.request(fix)
 }

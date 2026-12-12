@@ -37,29 +37,45 @@ class UiDevice:
         self.adb = AdbDevice(serial)
 
     def open_app(self):
-        current = self.d.app_current()
-        if current.get("package") == APP_PACKAGE:
-            # Already foreground — skip the stop/start churn (saves ~3-5s per
-            # call; open_app is invoked many times per test).
-            self._go_home(timeout=10.0)
-            return
-        self.d.app_stop(APP_PACKAGE)
-        self.wait_for_process_exit()
-        self.d.app_start(APP_PACKAGE)
-        deadline = time.time() + 15.0
-        while time.time() < deadline:
+        current = {}
+        for attempt in range(2):
+            current = self.d.app_current()
+            if current.get("package") == "com.google.android.permissioncontroller":
+                # A permission dialog from a just-installed/reset app covers
+                # PicPocket. Dismiss it; permissions are granted by conftest.
+                logger.info("Dismissing system permission dialog on %s", self.serial)
+                self.d.press("back")
+                time.sleep(0.5)
+                continue
+            if current.get("package") == APP_PACKAGE:
+                # Already foreground — skip the stop/start churn (saves ~3-5s
+                # per call; open_app is invoked many times per test).
+                self._go_home(timeout=10.0)
+            else:
+                self.d.app_stop(APP_PACKAGE)
+                self.wait_for_process_exit()
+                self.d.app_start(APP_PACKAGE)
+                deadline = time.time() + 15.0
+                while time.time() < deadline:
+                    current = self.d.app_current()
+                    if current.get("package") == APP_PACKAGE:
+                        break
+                    time.sleep(1)
+                self._go_home(timeout=15.0)
             current = self.d.app_current()
             if current.get("package") == APP_PACKAGE:
-                break
-            time.sleep(1)
-        self._go_home(timeout=15.0)
-        current = self.d.app_current()
-        if current.get("package") != APP_PACKAGE:
-            logger.error("App not in foreground after open_app (current=%s) on %s", current, self.serial)
+                logger.info("App opened on %s", self.serial)
+                return
+            logger.error(
+                "App not in foreground after open_app attempt %d (current=%s) on %s",
+                attempt + 1, current, self.serial,
+            )
             self.d.app_start(APP_PACKAGE)
-            self._go_home(timeout=10.0)
-        else:
-            logger.info("App opened on %s", self.serial)
+            time.sleep(1)
+        raise RuntimeError(
+            f"PicPocket did not reach the foreground after open_app "
+            f"(current={current}) on {self.serial}"
+        )
 
     def open_settings(self, timeout: float = 20.0):
         deadline = time.time() + timeout
@@ -259,20 +275,39 @@ class UiDevice:
         self.open_app()
         if not self.tap_text_by_bounds("Import PDF", timeout=10.0):
             logger.warning(
-                "Import PDF button not found on %s (current=%s); returning home",
+                "Import PDF button not found on %s (current=%s); retrying after home",
                 self.serial, self.d.app_current(),
             )
             self._go_home(timeout=5.0)
             if not self.tap_text_by_bounds("Import PDF", timeout=5.0):
-                logger.warning(
-                    "Import PDF button not found on %s (current=%s)",
-                    self.serial, self.d.app_current(),
+                raise RuntimeError(
+                    f"Import PDF button not found on {self.serial} "
+                    f"(current={self.d.app_current()})"
                 )
-                return
         # Wait for the SAF picker to come up instead of sleeping a fixed 3s
         # (fast when the picker is warm, and no worse when it is cold).
         if not self.d(description="Show roots").wait(timeout=10.0):
             logger.info("SAF picker did not surface 'Show roots' (may already be open)")
+        current = self.d.app_current()
+        if current.get("package") != "com.google.android.documentsui":
+            logger.error(
+                "SAF picker not foreground on %s (current=%s); reopening import",
+                self.serial, current,
+            )
+            self.open_app()
+            if not self.tap_text_by_bounds("Import PDF", timeout=10.0):
+                raise RuntimeError(
+                    f"Import PDF button not found after reopen on {self.serial} "
+                    f"(current={self.d.app_current()})"
+                )
+            if not self.d(description="Show roots").wait(timeout=10.0):
+                logger.info("SAF picker did not surface 'Show roots' after reopen")
+            current = self.d.app_current()
+            if current.get("package") != "com.google.android.documentsui":
+                raise RuntimeError(
+                    f"SAF picker not foreground on {self.serial} "
+                    f"(current={current})"
+                )
         self._navigate_saf(pdf_name, timeout)
         logger.info("PDF '%s' imported on %s", pdf_name, self.serial)
 
@@ -338,13 +373,28 @@ class UiDevice:
         except TimeoutError:
             # A stray back/tap can cancel DocumentsUI. The app then shows
             # "Folder selection cancelled" with Try Again; retry once, exactly
-            # what a user would do.
-            if not self.tap_text_by_bounds("Try Again", timeout=3.0):
-                raise
-            logger.warning(
-                "Folder selection was cancelled on %s; retrying after Try Again",
-                self.serial,
-            )
+            # what a user would do. If the picker returned to a different
+            # foreground app (custom launchers do this), reopen the app and
+            # the manual setup flow instead of failing on the wrong screen.
+            if self.tap_text_by_bounds("Try Again", timeout=3.0):
+                logger.warning(
+                    "Folder selection was cancelled on %s; retrying after Try Again",
+                    self.serial,
+                )
+            else:
+                logger.warning(
+                    "SAF picker disappeared on %s; reopening sync setup",
+                    self.serial,
+                )
+                self.open_app()
+                if not self.open_sync_screen():
+                    raise
+                if not (
+                    self.tap_text_by_bounds("Configure manually", timeout=5.0)
+                    or self.tap_text_by_bounds("Select Folder", timeout=2.0)
+                    or self.tap_text_by_bounds("Try Again", timeout=2.0)
+                ):
+                    raise
             self._select_nextcloud_root(timeout)
         self.tap_text_by_bounds("ALLOW", timeout=15.0)
         if self.hierarchy_contains("Enable sync to start syncing", timeout=0.5, kind="text"):
@@ -409,6 +459,61 @@ class UiDevice:
         if not parts or not parts[0].isdigit():
             return None
         return int(parts[0])
+
+    def local_page_sizes(self, doc_id: str) -> dict[str, int]:
+        """Return {filename: size} for the files in a document directory."""
+        # The glob must be expanded by a shell running as the app user; the
+        # outer adb shell cannot read the app's private data directory.
+        out = self.adb.shell(
+            f"run-as {APP_PACKAGE} sh -c 'wc -c files/documents/{doc_id}/* 2>/dev/null || true'",
+            timeout=10,
+        )
+        sizes: dict[str, int] = {}
+        for line in (out or "").splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[0].isdigit():
+                sizes[parts[-1].split("/")[-1]] = int(parts[0])
+        return sizes
+
+    def wait_for_local_pages(self, doc_id: str, timeout: float = 60.0) -> bool:
+        """Wait until every page in the newest metadata has a non-empty file.
+
+        The import writes page metadata one page at a time; a force-stop must
+        only interrupt the upload, not a page that is still being written.
+        """
+        deadline = time.time() + timeout
+        last: Optional[tuple] = None
+        while time.time() < deadline:
+            meta = self.read_device_metadata(doc_id)
+            pages = [
+                page for page in (meta or {}).get("pages") or []
+                if page.get("filename")
+            ]
+            if pages:
+                sizes = self.local_page_sizes(doc_id)
+                seen: set[str] = set()
+                missing: list[str] = []
+                mismatched: list[tuple] = []
+                for page in pages:
+                    name = page["filename"]
+                    if name in seen:
+                        continue
+                    seen.add(name)
+                    actual = sizes.get(name, 0)
+                    if actual <= 0:
+                        missing.append(name)
+                        continue
+                    expected = page.get("fileSizeBytes") or 0
+                    if expected > 0 and actual != expected:
+                        mismatched.append((name, actual, expected))
+                last = (len(seen), missing, mismatched)
+                if not missing and not mismatched:
+                    return True
+            time.sleep(2)
+        logger.warning(
+            "Local pages incomplete for %s on %s: %s", doc_id, self.serial, last
+        )
+        return False
 
     def read_device_metadata(self, doc_id: str) -> Optional[dict]:
         """Read the newest metadata.{V}.{P}.json for a doc from device storage."""

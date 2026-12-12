@@ -167,6 +167,8 @@ class WorkflowRepositoryImpl @Inject constructor(
         documentId: String,
         documentName: String?,
     ) {
+        // A bulk "Run now" or a repeated repair must not queue the same document twice.
+        if (pendingRunDao.countFor(workflow.id, documentId) > 0) return
         pendingRunDao.insert(
             WorkflowPendingRunEntity(
                 workflowId = workflow.id,

@@ -378,6 +378,21 @@ class DriveFileManager @Inject constructor(
         }
     }
 
+    /** Removes a document folder. Used only to clean up a failed first upload. */
+    suspend fun deleteDocFolder(treeUri: String, docId: String): Boolean = withContext(Dispatchers.IO) {
+        val root = DocumentFile.fromTreeUri(context, Uri.parse(treeUri))
+            ?: return@withContext false
+        try {
+            context.contentResolver.refresh(root.uri, null, null)
+        } catch (_: Throwable) { }
+        val folder = root.findFile(docId) ?: return@withContext true
+        try {
+            folder.delete()
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     suspend fun deleteFileByName(treeUri: String, docId: String, fileName: String): Boolean = withContext(Dispatchers.IO) {
         val root = DocumentFile.fromTreeUri(context, Uri.parse(treeUri)) ?: return@withContext false
         val folder = root.findFile(docId) ?: return@withContext false

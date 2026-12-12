@@ -131,6 +131,23 @@ class NextcloudOracle:
             )
             time.sleep(3)
 
+    def watch_write(
+        self,
+        path: str,
+        method: str = "PUT",
+        since: Optional[float] = None,
+    ):
+        """Return a server-side barrier for a completed WebDAV write.
+
+        Start it before the action, then `wait()` after the action. The
+        watcher blocks on the Nextcloud access log instead of sleeping and
+        re-reading the file.
+        """
+        from infra.nextcloud_log import NextcloudWriteWatcher
+
+        full = f"/remote.php/dav/files/{self.user}/{self._map_path(path).lstrip('/')}"
+        return NextcloudWriteWatcher(full, method=method, since=since)
+
     def head_file(self, path: str) -> tuple[bool, Optional[int]]:
         """PROPFIND a single file, returning (exists, content_length in bytes).
 

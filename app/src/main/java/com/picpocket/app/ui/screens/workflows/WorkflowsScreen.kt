@@ -37,6 +37,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -49,7 +50,11 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.picpocket.app.domain.workflow.model.ActionNode
+import com.picpocket.app.domain.workflow.model.FolderAccessFix
 import com.picpocket.app.domain.workflow.model.Workflow
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -60,6 +65,16 @@ fun WorkflowsScreen(
     viewModel: WorkflowsViewModel = hiltViewModel(),
 ) {
     val state by viewModel.uiState.collectAsState()
+
+    // A grant can be restored while this screen is in the background.
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) viewModel.refreshFolderGrants()
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     LaunchedEffect(initialWorkflowId) {
         if (initialWorkflowId != null) viewModel.openEditor(initialWorkflowId)
@@ -111,6 +126,14 @@ fun WorkflowsScreen(
                 verticalArrangement = Arrangement.spacedBy(4.dp),
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
             ) {
+                if (state.missingFolderGrants.isNotEmpty()) {
+                    item {
+                        FolderAccessWarning(
+                            grants = state.missingFolderGrants,
+                            onRepair = viewModel::requestRepair,
+                        )
+                    }
+                }
                 if (state.deferredCount > 0) {
                     item {
                         Text(
@@ -153,6 +176,52 @@ fun WorkflowsScreen(
                 TextButton(onClick = viewModel::cancelDelete) { Text("Cancel") }
             },
         )
+    }
+}
+
+@Composable
+private fun FolderAccessWarning(
+    grants: List<FolderAccessFix>,
+    onRepair: (FolderAccessFix) -> Unit,
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.errorContainer,
+        ),
+    ) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp)) {
+            Text(
+                "Folder access needed",
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+            )
+            Text(
+                "Android removed PicPocket's access to this folder.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.8f),
+            )
+            grants.forEach { grant ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f).padding(top = 6.dp)) {
+                        Text(
+                            grant.folderName,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                        )
+                        Text(
+                            "\"${grant.workflowName}\" can't save here",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.8f),
+                        )
+                    }
+                    TextButton(onClick = { onRepair(grant) }) { Text("Give access") }
+                }
+            }
+        }
     }
 }
 

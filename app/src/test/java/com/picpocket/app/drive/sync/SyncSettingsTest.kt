@@ -90,4 +90,17 @@ class SyncSettingsTest {
         assertNull(settings.syncInFlightDocId)
         assertNull(settings.syncInFlightAction)
     }
+
+    @Test
+    fun `repair marker persists independently of the in-flight journal`() {
+        settings.setRepair("doc-1", "push")
+        settings.setSyncInFlight(null, null)
+
+        assertEquals("doc-1", settings.repairDocId)
+        assertEquals("push", settings.repairAction)
+
+        settings.clearRepair()
+        assertNull(settings.repairDocId)
+        assertNull(settings.repairAction)
+    }
 }

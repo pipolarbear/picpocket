@@ -15,6 +15,7 @@ import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.verify
 import java.io.IOException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -70,8 +71,13 @@ class SyncManagerTest {
         every { syncSettings.syncEnabled } returns true
         every { syncSettings.lastSyncedAt = any() } returns Unit
         every { syncSettings.syncAttemptInProgress } returns false
+        every { syncSettings.lastSyncAttemptAt } returns 0L
         every { syncSettings.syncInFlightDocId } returns null
         every { syncSettings.syncInFlightAction } returns null
+        every { syncSettings.repairDocId } returns null
+        every { syncSettings.repairAction } returns null
+        every { syncSettings.setRepair(any(), any()) } returns Unit
+        every { syncSettings.clearRepair() } returns Unit
         every { syncSettings.setSyncInFlight(any(), any()) } returns Unit
         every { syncSettings.beginSyncAttempt() } returns Unit
         every { syncSettings.finishSyncAttempt(any(), any()) } returns Unit
@@ -82,6 +88,7 @@ class SyncManagerTest {
         every { localDriveIndex.passphraseCount } returns 0
         every { localDriveIndex.passphraseCount = any() } returns Unit
         every { defaultSyncScheduler.setSyncCallback(any()) } returns Unit
+        every { retryHandler.reset() } returns Unit
         coEvery { retryHandler.waitBeforeRetry() } returns Unit
         coEvery { retryHandler.onSuccess() } returns Unit
         coEvery { retryHandler.onFailure() } returns Unit
@@ -101,7 +108,10 @@ class SyncManagerTest {
         every { documentStore.isContentStashed(any()) } returns false
         every { contentPolicy.policyFor(any()) } returns com.picpocket.app.data.model.LocalContentPolicy.AUTO
 
-        syncManager = SyncManager(
+        syncManager = newManager()
+    }
+
+    private fun newManager() = SyncManager(
             driveAuthManager,
             documentRepository,
             documentStore,
@@ -123,7 +133,6 @@ class SyncManagerTest {
             appScope,
             context,
         )
-    }
 
     private fun doc(id: String, name: String = "Test", syncExclude: Boolean = false) =
         StoredDocument(id = id, name = name, createdAt = 0L, updatedAt = 0L, syncExclude = syncExclude)
@@ -344,6 +353,37 @@ class SyncManagerTest {
 
         coVerify(inverse = true) { uploadEngine.uploadNewDocument("doc-2") }
         assertTrue(syncManager.syncState.value is SyncState.Error)
+    }
+
+    @Test
+    fun `recover interrupted upload persists a repair marker`() {
+        every { syncSettings.syncAttemptInProgress } returns true
+        every { syncSettings.syncInFlightDocId } returns "doc-1"
+        every { syncSettings.syncInFlightAction } returns "push"
+        // Keep the recovery coroutine from starting a real sync after the test.
+        every { syncSettings.syncEnabled } returns false
+
+        syncManager = newManager()
+
+        verify { syncSettings.setRepair("doc-1", "push") }
+        verify { syncSettings.setSyncInFlight(null, null) }
+    }
+
+    @Test
+    fun `a persisted repair marker forces a full page push and clears on success`() = runTest {
+        every { syncSettings.repairDocId } returns "doc-1"
+        every { syncSettings.repairAction } returns "push"
+        syncManager = newManager()
+        val d = doc("doc-1")
+        coEvery { documentStore.listDocuments() } returns Result.success(listOf(d))
+        val r = remote("doc-1", version = 0, metadata = d)
+        coEvery { downloadEngine.listRemoteDocuments(any()) } returns listOf(r)
+        coEvery { uploadEngine.pushDocument("doc-1", 0, true) } returns true
+
+        syncManager.performSync()
+
+        coVerify { uploadEngine.pushDocument("doc-1", 0, true) }
+        verify { syncSettings.clearRepair() }
     }
 
     @Test

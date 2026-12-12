@@ -154,6 +154,97 @@ class WorkflowEditorViewModelTest {
     }
 
     @Test
+    fun `run now skips documents that do not match the conditions`() = runTest {
+        val action = RecordingAction(ActionType.ZIP)
+        val vm = viewModel(action)
+        docRepo.seedDocument("doc-1", "ikea")
+        docRepo.seedDocument("doc-2", "receipt")
+        val tagId = docRepo.createTag("reciept")
+        docRepo.setDocumentTags("doc-2", listOf(tagId))
+        vm.load(null)
+        vm.setName("w")
+        vm.addCondition(Condition.HasTag(tagId))
+        vm.addRoot(ActionType.ZIP)
+        vm.save()
+
+        vm.runNow()
+
+        assertEquals(1, action.runs)
+        assertEquals("receipt", wfRepo.observeRuns(vm.uiState.value.workflow.id).first().single().documentName)
+        assertTrue(vm.uiState.value.message!!.contains("receipt"))
+    }
+
+    @Test
+    fun `run now reports when no document matches`() = runTest {
+        val action = RecordingAction(ActionType.ZIP)
+        val vm = viewModel(action)
+        docRepo.seedDocument("doc-1", "ikea")
+        val tagId = docRepo.createTag("reciept")
+        vm.load(null)
+        vm.setName("w")
+        vm.addCondition(Condition.HasTag(tagId))
+        vm.addRoot(ActionType.ZIP)
+        vm.save()
+
+        vm.runNow()
+
+        assertEquals(0, action.runs)
+        assertEquals("No documents match this workflow's conditions", vm.uiState.value.message)
+    }
+
+    @Test
+    fun `run now processes every matching document when nothing is deleted`() = runTest {
+        val action = RecordingAction(ActionType.ZIP)
+        val vm = viewModel(action)
+        docRepo.seedDocument("doc-1", "one")
+        docRepo.seedDocument("doc-2", "two")
+        val tagId = docRepo.createTag("reciept")
+        docRepo.setDocumentTags("doc-1", listOf(tagId))
+        docRepo.setDocumentTags("doc-2", listOf(tagId))
+        vm.load(null)
+        vm.setName("w")
+        vm.addCondition(Condition.HasTag(tagId))
+        vm.addRoot(ActionType.ZIP)
+        vm.save()
+
+        vm.runNow()
+
+        assertEquals(0, vm.uiState.value.pendingBulkRunCount)
+        assertEquals(2, action.runs)
+        assertEquals(2, wfRepo.observeRuns(vm.uiState.value.workflow.id).first().size)
+        assertTrue(vm.uiState.value.message!!.contains("2 matching documents"))
+    }
+
+    @Test
+    fun `run now asks before deleting several matching documents`() = runTest {
+        val zip = RecordingAction(ActionType.ZIP)
+        val delete = RecordingAction(ActionType.DELETE)
+        val vm = viewModel(zip, delete)
+        docRepo.seedDocument("doc-1", "one")
+        docRepo.seedDocument("doc-2", "two")
+        val tagId = docRepo.createTag("reciept")
+        docRepo.setDocumentTags("doc-1", listOf(tagId))
+        docRepo.setDocumentTags("doc-2", listOf(tagId))
+        vm.load(null)
+        vm.setName("w")
+        vm.addCondition(Condition.HasTag(tagId))
+        vm.addRoot(ActionType.ZIP)
+        vm.addChild(vm.uiState.value.workflow.roots.first().id, ActionType.DELETE)
+        vm.save()
+
+        vm.runNow()
+
+        assertEquals(2, vm.uiState.value.pendingBulkRunCount)
+        assertEquals(0, zip.runs)
+
+        vm.confirmBulkRun()
+
+        assertEquals(2, zip.runs)
+        assertEquals(2, delete.runs)
+        assertEquals(0, vm.uiState.value.pendingBulkRunCount)
+    }
+
+    @Test
     fun `save is blocked when a save-to-folder action has no folder`() = runTest {
         val vm = viewModel(RecordingAction(ActionType.SAVE_TO_FOLDER))
         vm.load(null)
@@ -190,6 +281,25 @@ class WorkflowEditorViewModelTest {
         assertEquals("Pictures", params.displayName)
         assertEquals(uri, params.folderUri)
         assertTrue(folderAccess.isPersisted(Uri.parse(uri)))
+    }
+
+    @Test
+    fun `a folder pick that cannot keep access leaves the old folder`() {
+        val oldUri = "content://com.example.documents/tree/primary%3APictures"
+        folderAccess.persist(oldUri)
+        folderAccess.names[oldUri] = "Pictures"
+        val vm = viewModel(RecordingAction(ActionType.SAVE_TO_FOLDER))
+        vm.load(null)
+        vm.addRoot(ActionType.SAVE_TO_FOLDER)
+        val nodeId = vm.uiState.value.workflow.roots.first().id
+        vm.setNodeParams(nodeId, ActionParams.SaveToFolder(oldUri, "Pictures"))
+
+        folderAccess.takeResult = false
+        vm.onFolderPicked(nodeId, Uri.parse("content://com.example.documents/tree/primary%3AOther"))
+
+        val params = vm.uiState.value.workflow.roots.first().params as ActionParams.SaveToFolder
+        assertEquals(oldUri, params.folderUri)
+        assertEquals("Pictures", params.displayName)
     }
 
     @Test

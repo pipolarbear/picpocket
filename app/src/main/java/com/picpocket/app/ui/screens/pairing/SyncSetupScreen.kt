@@ -1,12 +1,8 @@
 package com.picpocket.app.ui.screens.pairing
 
 import android.Manifest
-import android.content.Context
-import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContract
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
@@ -73,6 +69,7 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import com.google.mlkit.vision.barcode.BarcodeScanning
 import com.google.mlkit.vision.common.InputImage
 import com.picpocket.app.drive.sync.DeviceInfo
+import com.picpocket.app.ui.components.OpenDocumentTreeAt
 import com.picpocket.app.util.QrCodeGenerator
 import java.util.concurrent.Executors
 
@@ -489,23 +486,4 @@ private fun QrScannerSheet(
             TextButton(onClick = onDismiss) { Text("Cancel") }
         }
     }
-}
-
-/** Opens the SAF tree picker pre-navigated to [input] when the provider supports it. */
-private class OpenDocumentTreeAt : ActivityResultContract<Uri?, Uri?>() {
-    override fun createIntent(context: Context, input: Uri?): Intent {
-        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
-        intent.addFlags(
-            Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
-                Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or Intent.FLAG_GRANT_PREFIX_URI_PERMISSION,
-        )
-        if (input != null) {
-            // DocumentsContract.EXTRA_INITIAL_URI (API 26+); literal to avoid a Robolectric stub gap.
-            intent.putExtra("android.provider.extra.INITIAL_URI", input)
-        }
-        return intent
-    }
-
-    override fun parseResult(resultCode: Int, intent: Intent?): Uri? =
-        if (resultCode == android.app.Activity.RESULT_OK) intent?.data else null
 }
