@@ -33,13 +33,34 @@ class UploadEngineTest {
     private val localDriveIndex = mockk<LocalDriveIndex>()
     private val encryptionManager = mockk<com.picpocket.app.drive.EncryptionManager>(relaxed = true)
 
+    /** The provider's view of the doc folder during the test. */
+    private val remoteFiles = mutableMapOf<String, Long>()
+
     private lateinit var uploadEngine: UploadEngine
 
     @Before
     fun setUp() {
+        remoteFiles.clear()
         every { localDriveIndex.getRootTreeUri() } returns "content://tree/"
         every { localDriveIndex.passphraseCount } returns 1
         every { encryptionManager.uploadedSize(any()) } returns 3L
+        coEvery { driveFileManager.createDocFolder(any(), any()) } returns true
+        coEvery { driveFileManager.listFileLengths(any(), any()) } answers { remoteFiles.toMap() }
+        coEvery { driveFileManager.listFileNames(any(), any()) } answers { remoteFiles.keys.toList() }
+        coEvery { driveFileManager.deleteFileByName(any(), any(), any()) } answers {
+            remoteFiles.remove(invocation.args[2] as String)
+            true
+        }
+        coEvery { driveFileManager.deleteDocFolder(any(), any()) } answers {
+            remoteFiles.clear()
+            true
+        }
+        coEvery { driveFileManager.writeFile(any(), any(), any(), any()) } answers {
+            val name = invocation.args[2] as String
+            val data = invocation.args[3] as ByteArray
+            remoteFiles[name] = if (MetadataNaming.isMetadata(name)) data.size.toLong() else 3L
+            WriteOutcome.Verified
+        }
         uploadEngine = UploadEngine(
             driveFileManager,
             documentStore,
@@ -63,7 +84,6 @@ class UploadEngineTest {
         val d = doc("doc-1", listOf(StoredPage(pageNumber = 1, filename = "abc123.jpg", createdAt = 0L)))
         coEvery { documentStore.readMetadata("doc-1") } returns Result.success(d)
         coEvery { documentStore.metadataVersion("doc-1") } returns 0
-        coEvery { driveFileManager.createDocFolder("content://tree/", "doc-1") } returns true
         every { documentStore.pageFile("doc-1", "abc123.jpg") } returns tempPage()
         coEvery { driveFileManager.writeFile(any(), any(), any(), any()) } returns WriteOutcome.Failed("boom")
 
@@ -77,7 +97,6 @@ class UploadEngineTest {
         val d = doc("doc-1", emptyList())
         coEvery { documentStore.readMetadata("doc-1") } returns Result.success(d)
         coEvery { documentStore.metadataVersion("doc-1") } returns 0
-        coEvery { driveFileManager.createDocFolder(any(), any()) } returns true
         coEvery { driveFileManager.writeFile(any(), any(), eq(MetadataNaming.name(0, 1)), any()) } returns WriteOutcome.Failed("meta boom")
 
         val result = uploadEngine.uploadNewDocument("doc-1")
@@ -90,17 +109,44 @@ class UploadEngineTest {
         val d = doc("doc-1", listOf(StoredPage(pageNumber = 1, filename = "abc123.jpg", createdAt = 0L)))
         coEvery { documentStore.readMetadata("doc-1") } returns Result.success(d)
         coEvery { documentStore.metadataVersion("doc-1") } returns 0
-        coEvery { driveFileManager.createDocFolder(any(), any()) } returns true
         every { documentStore.pageFile("doc-1", "abc123.jpg") } returns tempPage()
-        coEvery { driveFileManager.writeFile(any(), any(), any(), any()) } returns WriteOutcome.Verified
-        coEvery { driveFileManager.listFileNames("content://tree/", "doc-1") } returns emptyList()
         coEvery { documentStore.writeMetadataAt("doc-1", d, 0, 1) } returns Result.success(Unit)
 
         val result = uploadEngine.uploadNewDocument("doc-1")
 
         assertTrue(result)
+        coVerify { driveFileManager.writeFile(any(), any(), eq("abc123.jpg"), any()) }
         coVerify { driveFileManager.writeFile(any(), any(), eq(MetadataNaming.name(0, 1)), any()) }
         coVerify { documentStore.writeMetadataAt("doc-1", d, 0, 1) }
+    }
+
+    @Test
+    fun `uploadNewDocument repairs a zero-byte page left by a previous attempt`() = runTest {
+        val d = doc("doc-1", listOf(StoredPage(pageNumber = 1, filename = "abc123.jpg", createdAt = 0L)))
+        coEvery { documentStore.readMetadata("doc-1") } returns Result.success(d)
+        coEvery { documentStore.metadataVersion("doc-1") } returns 0
+        every { documentStore.pageFile("doc-1", "abc123.jpg") } returns tempPage()
+        coEvery { documentStore.writeMetadataAt("doc-1", d, 0, 1) } returns Result.success(Unit)
+        remoteFiles["abc123.jpg"] = 0L
+
+        val result = uploadEngine.uploadNewDocument("doc-1")
+
+        assertTrue(result)
+        assertTrue((remoteFiles["abc123.jpg"] ?: 0L) > 0L)
+        coVerify { driveFileManager.writeFile(any(), any(), eq("abc123.jpg"), any()) }
+    }
+
+    @Test
+    fun `uploadNewDocument fails instead of uploading an empty local page`() = runTest {
+        val d = doc("doc-1", listOf(StoredPage(pageNumber = 1, filename = "abc123.jpg", createdAt = 0L)))
+        coEvery { documentStore.readMetadata("doc-1") } returns Result.success(d)
+        coEvery { documentStore.metadataVersion("doc-1") } returns 0
+        val empty = File.createTempFile("test", ".jpg")
+        every { documentStore.pageFile("doc-1", "abc123.jpg") } returns empty
+
+        val result = uploadEngine.uploadNewDocument("doc-1")
+
+        assertFalse(result)
     }
 
     @Test
@@ -108,17 +154,10 @@ class UploadEngineTest {
         val d = doc("doc-1", listOf(StoredPage(pageNumber = 1, filename = "abc123.jpg", createdAt = 0L)))
         coEvery { documentStore.readMetadata("doc-1") } returns Result.success(d)
         coEvery { documentStore.metadataVersion("doc-1") } returns 4
-        coEvery { driveFileManager.createDocFolder(any(), any()) } returns true
         every { documentStore.pageFile("doc-1", "abc123.jpg") } returns tempPage()
-        coEvery { driveFileManager.listFileLengths("content://tree/", "doc-1") } returns mapOf(
-            "stale.jpg" to 1L,
-            MetadataNaming.name(3, 1) to 1L,
-        )
-        coEvery { driveFileManager.listFileNames("content://tree/", "doc-1") } returns
-            listOf("stale.jpg", MetadataNaming.name(3, 1))
-        coEvery { driveFileManager.writeFile(any(), any(), any(), any()) } returns WriteOutcome.Verified
-        coEvery { driveFileManager.deleteFileByName(any(), any(), any()) } returns true
         coEvery { documentStore.writeMetadataAt("doc-1", d, 4, 1) } returns Result.success(Unit)
+        remoteFiles["stale.jpg"] = 1L
+        remoteFiles[MetadataNaming.name(3, 1)] = 1L
 
         val result = uploadEngine.pushDocument("doc-1", 1)
 
@@ -144,16 +183,9 @@ class UploadEngineTest {
         )
         coEvery { documentStore.readMetadata("doc-1") } returns Result.success(d)
         coEvery { documentStore.metadataVersion("doc-1") } returns 4
-        coEvery { driveFileManager.createDocFolder(any(), any()) } returns true
         every { documentStore.pageFile("doc-1", "abc123.jpg") } returns tempPage()
-        // The provider claims the interrupted page is complete.
-        coEvery { driveFileManager.listFileLengths("content://tree/", "doc-1") } returns
-            mapOf("abc123.jpg" to 3L)
-        coEvery { driveFileManager.listFileNames("content://tree/", "doc-1") } returns
-            listOf("abc123.jpg")
-        coEvery { driveFileManager.writeFile(any(), any(), any(), any()) } returns
-            WriteOutcome.Verified
         coEvery { documentStore.writeMetadataAt("doc-1", d, 4, 1) } returns Result.success(Unit)
+        remoteFiles["abc123.jpg"] = 3L
 
         val result = uploadEngine.pushDocument("doc-1", 1, forceAllPages = true)
 
@@ -162,21 +194,20 @@ class UploadEngineTest {
     }
 
     @Test
-    fun `forceReEncryptDocument re-uploads every page under current count`() = runTest {        val d = doc("doc-1", listOf(StoredPage(pageNumber = 1, filename = "abc123.jpg", createdAt = 0L)))
+    fun `forceReEncryptDocument re-uploads every page under current count`() = runTest {
+        val d = doc("doc-1", listOf(StoredPage(pageNumber = 1, filename = "abc123.jpg", createdAt = 0L)))
         coEvery { documentStore.readMetadata("doc-1") } returns Result.success(d)
         coEvery { documentStore.metadataVersion("doc-1") } returns 2
-        coEvery { driveFileManager.createDocFolder(any(), any()) } returns true
         every { documentStore.pageFile("doc-1", "abc123.jpg") } returns tempPage()
-        coEvery { driveFileManager.writeFile(any(), any(), any(), any()) } returns WriteOutcome.Verified
-        coEvery { driveFileManager.listFileNames("content://tree/", "doc-1") } returns listOf("abc123.jpg", MetadataNaming.name(2, 0))
-        coEvery { driveFileManager.deleteFileByName(any(), any(), any()) } returns true
         coEvery { documentStore.writeMetadataAt("doc-1", d, 2, 1) } returns Result.success(Unit)
+        remoteFiles["abc123.jpg"] = 3L
+        remoteFiles[MetadataNaming.name(2, 0)] = 1L
 
         val result = uploadEngine.forceReEncryptDocument("doc-1")
 
         assertTrue(result)
         coVerify { driveFileManager.writeFile(any(), any(), eq("abc123.jpg"), any()) }
-        coVerify { driveFileManager.deleteFileByName("content://tree/", "doc-1", MetadataNaming.name(2, 0)) }
+        coVerify { driveFileManager.deleteFileByName(any(), any(), eq(MetadataNaming.name(2, 0))) }
         coVerify { documentStore.writeMetadataAt("doc-1", d, 2, 1) }
     }
 
@@ -191,10 +222,7 @@ class UploadEngineTest {
         )
         coEvery { documentStore.readMetadata("doc-1") } returns Result.success(d)
         coEvery { documentStore.metadataVersion("doc-1") } returns 0
-        coEvery { driveFileManager.createDocFolder(any(), any()) } returns true
         every { documentStore.pageFile("doc-1", "source.pdf") } returns tempPage()
-        coEvery { driveFileManager.writeFile(any(), any(), any(), any()) } returns WriteOutcome.Verified
-        coEvery { driveFileManager.listFileNames("content://tree/", "doc-1") } returns emptyList()
         coEvery { documentStore.writeMetadataAt("doc-1", d, 0, 1) } returns Result.success(Unit)
 
         val result = uploadEngine.uploadNewDocument("doc-1")

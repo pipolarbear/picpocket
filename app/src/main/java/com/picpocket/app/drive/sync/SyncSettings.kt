@@ -73,6 +73,26 @@ class SyncSettings @Inject constructor(
     }
 
     /**
+     * The document whose interrupted transfer still needs a forced page
+     * repair. Kept until the repair upload has been verified so another
+     * process death cannot lose it.
+     */
+    val repairDocId: String?
+        get() = statusPrefs.getString(KEY_REPAIR_DOC, null)
+
+    val repairAction: String?
+        get() = statusPrefs.getString(KEY_REPAIR_ACTION, null)
+
+    fun setRepair(docId: String?, action: String?) {
+        statusPrefs.edit()
+            .putString(KEY_REPAIR_DOC, docId)
+            .putString(KEY_REPAIR_ACTION, action)
+            .commit()
+    }
+
+    fun clearRepair() = setRepair(null, null)
+
+    /**
      * Marks an attempt as running. If the process dies before [finishSyncAttempt]
      * the flag stays set and the next launch reports an interrupted sync.
      */
@@ -113,5 +133,7 @@ class SyncSettings @Inject constructor(
         private const val KEY_LAST_REASON = "last_sync_reason"
         private const val KEY_IN_FLIGHT_DOC = "sync_in_flight_doc"
         private const val KEY_IN_FLIGHT_ACTION = "sync_in_flight_action"
+        private const val KEY_REPAIR_DOC = "sync_repair_doc"
+        private const val KEY_REPAIR_ACTION = "sync_repair_action"
     }
 }
