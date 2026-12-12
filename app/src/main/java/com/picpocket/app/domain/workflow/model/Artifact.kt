@@ -8,11 +8,14 @@ data class Artifact(
     val redacted: Boolean = false,
 )
 
+/** Machine-readable failure causes the UI can offer to repair. */
+enum class FailureCode { FOLDER_ACCESS_REVOKED }
+
 /** Outcome of a single action. */
 sealed interface ActionResult {
     data class Success(val artifact: Artifact, val note: String? = null) : ActionResult
     data object Skip : ActionResult
-    data class Failure(val reason: String) : ActionResult
+    data class Failure(val reason: String, val code: FailureCode? = null) : ActionResult
 }
 
 enum class NodeStatus { SUCCESS, SKIPPED, FAILED, DEFERRED }
@@ -27,6 +30,8 @@ data class NodeResult(
     val durationMs: Long = 0,
     /** Extra success detail, e.g. the name/size of the saved file. */
     val note: String? = null,
+    /** Set when the UI can offer a specific repair for this failure. */
+    val failureCode: FailureCode? = null,
 )
 
 enum class RunStatus { SUCCESS, PARTIAL_FAILURE, FAILURE, DEFERRED }

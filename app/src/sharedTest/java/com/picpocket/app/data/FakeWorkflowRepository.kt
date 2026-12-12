@@ -83,6 +83,7 @@ class FakeWorkflowRepository : WorkflowRepository {
         documentId: String,
         documentName: String?,
     ) {
+        if (deferred.any { it.workflowId == workflow.id && it.documentId == documentId }) return
         deferred.add(
             DeferredRun(
                 id = nextDeferredId++,

@@ -15,11 +15,15 @@ import com.picpocket.app.data.model.DocumentId
 import com.picpocket.app.data.model.Tag
 import com.picpocket.app.data.repository.DocumentRepository
 import com.picpocket.app.data.repository.WorkflowRepository
+import com.picpocket.app.data.workflow.FolderAccessRepairBus
 import com.picpocket.app.di.SearchablePdf
 import com.picpocket.app.domain.export.PageSize
 import com.picpocket.app.domain.export.PdfGenerator
 import com.picpocket.app.domain.render.PageThumbCache
 import com.picpocket.app.domain.storage.FolderWriter
+import com.picpocket.app.domain.workflow.FolderAccessRepair
+import com.picpocket.app.domain.workflow.model.FolderAccessFix
+import com.picpocket.app.domain.workflow.model.Workflow
 import com.picpocket.app.drive.SyncState
 import com.picpocket.app.drive.sync.SyncManager
 import com.picpocket.app.drive.sync.SyncProgress
@@ -88,6 +92,8 @@ data class HomeUiState(
     val renameOverwriteTargetName: String = "",
     /** Workflow runs waiting for a network connection. */
     val deferredCount: Int = 0,
+    /** Save steps whose Android folder permission was lost. */
+    val folderAccessIssues: List<FolderAccessFix> = emptyList(),
     /** A document is being written into a picked SAF folder. */
     val savingToShareTarget: Boolean = false,
     /** App-scoped sync status shown in the Home top bar. */
@@ -105,6 +111,8 @@ class HomeViewModel @Inject constructor(
     private val pageThumbCache: PageThumbCache,
     @SearchablePdf private val pdfGenerator: PdfGenerator,
     private val syncManager: SyncManager,
+    private val folderRepair: FolderAccessRepair,
+    private val repairBus: FolderAccessRepairBus,
 ) : AndroidViewModel(application) {
 
     private val _uiState = MutableStateFlow(HomeUiState())
@@ -171,6 +179,12 @@ class HomeViewModel @Inject constructor(
         viewModelScope.launch {
             workflowRepository.observeDeferredCount().collect { count ->
                 _uiState.update { it.copy(deferredCount = count) }
+            }
+        }
+
+        viewModelScope.launch {
+            workflowRepository.observeWorkflows().collect { workflows ->
+                _uiState.update { it.copy(folderAccessIssues = missingFolderGrants(workflows)) }
             }
         }
 
@@ -490,6 +504,21 @@ class HomeViewModel @Inject constructor(
     fun retrySync() {
         syncManager.startSync()
     }
+
+    /** Asks the global repair host to open the folder picker for this step. */
+    fun requestRepair(fix: FolderAccessFix) = repairBus.request(fix)
+
+    /** Re-checks folder grants, e.g. when returning from the picker. */
+    fun refreshFolderAccess() {
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(folderAccessIssues = missingFolderGrants(workflowRepository.listEnabled()))
+            }
+        }
+    }
+
+    private fun missingFolderGrants(workflows: List<Workflow>): List<FolderAccessFix> =
+        workflows.filter { it.enabled }.flatMap(folderRepair::missingGrants)
 
     fun importPdf(uri: Uri) {
         _uiState.update { it.copy(showImportProgress = true, importErrorMessage = null) }

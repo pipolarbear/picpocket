@@ -1,7 +1,7 @@
 package com.picpocket.app.ui.screens.workflows
 
+import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,6 +24,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
@@ -72,6 +73,8 @@ import com.picpocket.app.domain.workflow.model.NodeStatus
 import com.picpocket.app.domain.workflow.model.TriggerEvent
 import com.picpocket.app.domain.workflow.model.RunStatus
 import com.picpocket.app.domain.workflow.model.WorkflowApps
+import com.picpocket.app.domain.workflow.model.allNodes
+import com.picpocket.app.ui.components.OpenDocumentTreeAt
 import java.text.DateFormat
 import java.util.Date
 
@@ -109,7 +112,7 @@ fun WorkflowEditorContent(
     var showAddRootMenu by remember { mutableStateOf(false) }
 
     val folderPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocumentTree(),
+        contract = OpenDocumentTreeAt(),
     ) { uri ->
         val target = folderTargetNodeId
         if (uri != null && target != null) {
@@ -142,9 +145,14 @@ fun WorkflowEditorContent(
                     viewModel = viewModel,
                     showAddRootMenu = showAddRootMenu,
                     onShowAddRootMenu = { showAddRootMenu = it },
-                    onPickFolder = {
-                        folderTargetNodeId = it
-                        folderPicker.launch(null)
+                    onPickFolder = { nodeId ->
+                        folderTargetNodeId = nodeId
+                        val current = state.workflow.allNodes()
+                            .firstOrNull { it.id == nodeId }
+                            ?.params as? ActionParams.SaveToFolder
+                        folderPicker.launch(
+                            current?.folderUri?.takeIf { it.isNotBlank() }?.let(Uri::parse),
+                        )
                     },
                 )
             }
@@ -158,7 +166,9 @@ fun WorkflowEditorContent(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Button(onClick = viewModel::save) { Text("Save") }
-                OutlinedButton(onClick = viewModel::runNow) { Text("Run now") }
+                OutlinedButton(onClick = viewModel::runNow, enabled = !state.runningNow) {
+                    Text(if (state.runningNow) "Running…" else "Run now")
+                }
                 Spacer(Modifier.weight(1f))
                 state.runs.firstOrNull()?.let { run ->
                     Text(
@@ -173,6 +183,25 @@ fun WorkflowEditorContent(
         SnackbarHost(
             hostState = snackbarHostState,
             modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 64.dp),
+        )
+    }
+
+    if (state.pendingBulkRunCount > 0) {
+        AlertDialog(
+            onDismissRequest = viewModel::cancelBulkRun,
+            title = { Text("Run on ${state.pendingBulkRunCount} documents?") },
+            text = {
+                Text(
+                    "Every matching document will be processed, and the delete step " +
+                        "will remove it from PicPocket.",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = viewModel::confirmBulkRun) { Text("Run") }
+            },
+            dismissButton = {
+                TextButton(onClick = viewModel::cancelBulkRun) { Text("Cancel") }
+            },
         )
     }
 }

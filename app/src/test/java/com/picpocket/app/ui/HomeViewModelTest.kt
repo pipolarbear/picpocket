@@ -5,12 +5,18 @@ import android.graphics.Bitmap
 import android.net.Uri
 import com.picpocket.app.data.FakeDocumentRepository
 import com.picpocket.app.data.FakeWorkflowRepository
+import com.picpocket.app.data.workflow.FolderAccessRepairBus
 import com.picpocket.app.domain.export.FakePdfGenerator
 import com.picpocket.app.domain.render.PageRenderer
 import com.picpocket.app.domain.render.PageThumbCache
+import com.picpocket.app.domain.storage.FakeFolderAccess
 import com.picpocket.app.domain.storage.FakeFolderWriter
+import com.picpocket.app.domain.workflow.FolderAccessRepair
 import com.picpocket.app.drive.SyncState
 import com.picpocket.app.drive.sync.SyncManager
+import com.picpocket.app.domain.workflow.model.ActionNode
+import com.picpocket.app.domain.workflow.model.ActionParams
+import com.picpocket.app.domain.workflow.model.ActionType
 import com.picpocket.app.domain.workflow.model.TriggerEvent
 import io.mockk.every
 import io.mockk.mockk
@@ -45,6 +51,8 @@ class HomeViewModelTest {
 
     private lateinit var repo: FakeDocumentRepository
     private lateinit var workflowRepo: FakeWorkflowRepository
+    private lateinit var folderAccess: FakeFolderAccess
+    private lateinit var repairBus: FolderAccessRepairBus
     private lateinit var app: Application
     private lateinit var viewModel: HomeViewModel
     private lateinit var pdf: FakePdfGenerator
@@ -53,19 +61,23 @@ class HomeViewModelTest {
     fun setUp() {
         repo = FakeDocumentRepository()
         workflowRepo = FakeWorkflowRepository()
+        folderAccess = FakeFolderAccess()
+        repairBus = FolderAccessRepairBus()
         app = RuntimeEnvironment.getApplication() as Application
         pdf = FakePdfGenerator()
         val syncManager = mockk<SyncManager>(relaxed = true)
         every { syncManager.syncState } returns MutableStateFlow(SyncState.Idle)
         every { syncManager.syncProgress } returns MutableStateFlow(null)
         viewModel = HomeViewModel(
-            app,
-            repo,
-            workflowRepo,
-            FakeFolderWriter(),
-            PageThumbCache(app, PageRenderer()),
-            pdf,
-            syncManager,
+            application = app,
+            repository = repo,
+            workflowRepository = workflowRepo,
+            folderWriter = FakeFolderWriter(),
+            pageThumbCache = PageThumbCache(app, PageRenderer()),
+            pdfGenerator = pdf,
+            syncManager = syncManager,
+            folderRepair = FolderAccessRepair(folderAccess, workflowRepo, repo),
+            repairBus = repairBus,
         )
     }
 
@@ -97,6 +109,58 @@ class HomeViewModelTest {
         coroutineRule.dispatcher.scheduler.advanceUntilIdle()
 
         assertEquals(1, viewModel.uiState.value.deferredCount)
+    }
+
+    @Test
+    fun `missing folder access is shown on home`() = runTest {
+        val folder = "content://com.example.documents/tree/primary%3AReceipts"
+        workflowRepo.save(
+            Workflow(
+                name = "reciepts",
+                triggers = listOf(TriggerEvent.TAGGED),
+                roots = listOf(
+                    ActionNode(
+                        id = "save",
+                        type = ActionType.SAVE_TO_FOLDER,
+                        params = ActionParams.SaveToFolder(folder, "Receipts"),
+                    ),
+                ),
+            ),
+        )
+        coroutineRule.dispatcher.scheduler.advanceUntilIdle()
+
+        val issue = viewModel.uiState.value.folderAccessIssues.single()
+        assertEquals("reciepts", issue.workflowName)
+        assertEquals("Receipts", issue.folderName)
+
+        viewModel.requestRepair(issue)
+        assertEquals(issue, repairBus.requests.value)
+    }
+
+    @Test
+    fun `restoring the grant clears the home warning`() = runTest {
+        val folder = "content://com.example.documents/tree/primary%3AReceipts"
+        workflowRepo.save(
+            Workflow(
+                name = "reciepts",
+                triggers = listOf(TriggerEvent.TAGGED),
+                roots = listOf(
+                    ActionNode(
+                        id = "save",
+                        type = ActionType.SAVE_TO_FOLDER,
+                        params = ActionParams.SaveToFolder(folder, "Receipts"),
+                    ),
+                ),
+            ),
+        )
+        coroutineRule.dispatcher.scheduler.advanceUntilIdle()
+        assertTrue(viewModel.uiState.value.folderAccessIssues.isNotEmpty())
+
+        folderAccess.persist(folder)
+        viewModel.refreshFolderAccess()
+        coroutineRule.dispatcher.scheduler.advanceUntilIdle()
+
+        assertTrue(viewModel.uiState.value.folderAccessIssues.isEmpty())
     }
 
     @Test

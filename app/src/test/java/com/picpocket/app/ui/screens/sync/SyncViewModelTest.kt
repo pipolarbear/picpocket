@@ -62,6 +62,7 @@ class SyncViewModelTest {
         every { syncSettings.syncEnabled } returns false
         every { localDriveIndex.hasValidFolder() } returns false
         every { localDriveIndex.getRootFolderName() } returns ""
+        every { localDriveIndex.getRootTreeUri() } returns ""
         every { localDriveIndex.passphraseCount } returns 0
         every { localDriveIndex.passphraseCount = any() } returns Unit
         every { deviceRegistry.getMyDeleted() } returns emptyList()
@@ -105,6 +106,7 @@ class SyncViewModelTest {
         every { driveAuthManager.authState } returns MutableStateFlow(DriveAuthState.Connected)
         viewModel.verifyConnection()
         assertEquals(ConnectionState.Disconnected, viewModel.uiState.value.connectionState)
+        assertEquals("", viewModel.uiState.value.folderUri)
     }
 
     @Test
@@ -112,12 +114,18 @@ class SyncViewModelTest {
         every { driveAuthManager.authState } returns MutableStateFlow(DriveAuthState.Connected)
         every { localDriveIndex.hasValidFolder() } returns true
         every { localDriveIndex.getRootFolderName() } returns "My Drive Folder"
+        every { localDriveIndex.getRootTreeUri() } returns
+            "content://com.example.documents/tree/primary%3AMyDrive"
 
         viewModel.verifyConnection()
 
         val state = viewModel.uiState.value
         assertEquals(ConnectionState.Connected, state.connectionState)
         assertEquals("My Drive Folder", state.folderName)
+        assertEquals(
+            "content://com.example.documents/tree/primary%3AMyDrive",
+            state.folderUri,
+        )
     }
 
     @Test

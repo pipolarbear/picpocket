@@ -1,6 +1,7 @@
 package com.picpocket.app
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -24,8 +25,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.navigation.compose.rememberNavController
+import com.picpocket.app.data.workflow.FolderAccessFixIntent
+import com.picpocket.app.data.workflow.FolderAccessRepairBus
 import com.picpocket.app.drive.BiometricGate
+import com.picpocket.app.ui.components.FolderAccessRepairHost
 import com.picpocket.app.ui.navigation.PicPocketNavGraph
+import com.picpocket.app.ui.navigation.Routes
 import com.picpocket.app.ui.theme.PicPocketTheme
 import com.picpocket.app.ui.theme.ThemeManager
 import dagger.hilt.android.AndroidEntryPoint
@@ -36,6 +41,7 @@ class MainActivity : AppCompatActivity() {
 
     @Inject lateinit var themeManager: ThemeManager
     @Inject lateinit var biometricGate: BiometricGate
+    @Inject lateinit var folderAccessRepairBus: FolderAccessRepairBus
 
     private var authenticated by mutableStateOf(false)
 
@@ -52,6 +58,16 @@ class MainActivity : AppCompatActivity() {
             authenticated = true
         }
 
+        // A notification tap can carry a folder repair. On recreation, only a
+        // still-pending request comes back from saved state, so a completed one
+        // is not reopened.
+        val repair = if (savedInstanceState == null) {
+            FolderAccessFixIntent.read(intent)
+        } else {
+            FolderAccessFixIntent.read(savedInstanceState)
+        }
+        repair?.let(folderAccessRepairBus::request)
+
         setContent {
             PicPocketTheme(themeManager = themeManager) {
                 Surface(
@@ -62,6 +78,15 @@ class MainActivity : AppCompatActivity() {
                         NotificationPermissionRequest()
                         val navController = rememberNavController()
                         PicPocketNavGraph(navController = navController)
+                        FolderAccessRepairHost(
+                            authenticated = authenticated,
+                            onOpenWorkflows = {
+                                val route = navController.currentDestination?.route
+                                if (route == null || !route.startsWith("workflows")) {
+                                    navController.navigate(Routes.workflows())
+                                }
+                            },
+                        )
                     } else {
                         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                             Text(
@@ -74,6 +99,17 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        FolderAccessFixIntent.read(intent)?.let(folderAccessRepairBus::request)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        folderAccessRepairBus.requests.value?.let { FolderAccessFixIntent.save(outState, it) }
+        super.onSaveInstanceState(outState)
     }
 }
 

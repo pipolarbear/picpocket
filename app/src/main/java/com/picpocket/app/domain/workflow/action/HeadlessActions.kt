@@ -1,6 +1,8 @@
 package com.picpocket.app.domain.workflow.action
 
 import android.net.Uri
+import com.picpocket.app.debug.Category
+import com.picpocket.app.debug.Tracing
 import com.picpocket.app.domain.storage.FolderAccess
 import com.picpocket.app.domain.storage.FolderWriter
 import com.picpocket.app.domain.storage.TrashSettings
@@ -9,6 +11,7 @@ import com.picpocket.app.domain.workflow.model.ActionParams
 import com.picpocket.app.domain.workflow.model.ActionResult
 import com.picpocket.app.domain.workflow.model.ActionType
 import com.picpocket.app.domain.workflow.model.Artifact
+import com.picpocket.app.domain.workflow.model.FailureCode
 import com.picpocket.app.util.ZipUtil
 import java.io.File
 import javax.inject.Inject
@@ -71,7 +74,18 @@ class SaveToFolderAction @Inject constructor(
         }
         val treeUri = Uri.parse(config.folderUri)
         if (!folderAccess.isPersisted(treeUri)) {
-            return ActionResult.Failure("save-to-folder: folder access was revoked; pick it again")
+            val persisted = runCatching {
+                ctx.app.contentResolver.persistedUriPermissions.size
+            }.getOrDefault(0)
+            Tracing.w(
+                Category.WORKFLOW,
+                TAG,
+                "save-to-folder: no persisted grant for ${treeUri.authority}; app holds $persisted grant(s)",
+            )
+            return ActionResult.Failure(
+                "save-to-folder: folder access was revoked; pick it again",
+                FailureCode.FOLDER_ACCESS_REVOKED,
+            )
         }
         val source = ctx.ensurePdf(input, redact = config.redact)
         val name = "${ctx.document.name.replace(" ", "_").replace("/", "_")}.${source.extension()}"
@@ -87,10 +101,17 @@ class SaveToFolderAction @Inject constructor(
                     note = "Saved as ${saved.name}" + (size?.let { " ($it)" } ?: ""),
                 )
             },
-            onFailure = {
-                ActionResult.Failure("save-to-folder: ${it.message ?: "could not write $name"}")
+            onFailure = { error ->
+                ActionResult.Failure(
+                    "save-to-folder: ${error.message ?: "could not write $name"}",
+                    if (error is SecurityException) FailureCode.FOLDER_ACCESS_REVOKED else null,
+                )
             },
         )
+    }
+
+    private companion object {
+        const val TAG = "SaveToFolderAction"
     }
 }
 

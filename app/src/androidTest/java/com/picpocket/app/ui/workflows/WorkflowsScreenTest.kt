@@ -8,7 +8,11 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.picpocket.app.data.FakeDocumentRepository
 import com.picpocket.app.data.FakeWorkflowRepository
+import com.picpocket.app.data.workflow.FolderAccessRepairBus
+import com.picpocket.app.domain.storage.FakeFolderAccess
+import com.picpocket.app.domain.workflow.FolderAccessRepair
 import com.picpocket.app.domain.workflow.model.ActionNode
 import com.picpocket.app.domain.workflow.model.ActionType
 import com.picpocket.app.domain.workflow.model.TriggerEvent
@@ -28,6 +32,16 @@ class WorkflowsScreenTest {
 
     private val repo = FakeWorkflowRepository()
 
+    private fun createViewModel() = WorkflowsViewModel(
+        workflowRepository = repo,
+        folderRepair = FolderAccessRepair(
+            folderAccess = FakeFolderAccess(),
+            workflowRepository = repo,
+            documentRepository = FakeDocumentRepository(),
+        ),
+        repairBus = FolderAccessRepairBus(),
+    )
+
     @Test
     fun duplicateAddsACopy() {
         runBlocking {
@@ -39,7 +53,7 @@ class WorkflowsScreenTest {
                 ),
             )
         }
-        val viewModel = WorkflowsViewModel(repo)
+        val viewModel = createViewModel()
         composeRule.setContent {
             MaterialTheme {
                 WorkflowsScreen(onNavigateBack = {}, viewModel = viewModel)
@@ -64,7 +78,7 @@ class WorkflowsScreenTest {
                 ),
             )
         }
-        val viewModel = WorkflowsViewModel(repo)
+        val viewModel = createViewModel()
         composeRule.setContent {
             MaterialTheme {
                 WorkflowsScreen(onNavigateBack = {}, viewModel = viewModel)

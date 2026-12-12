@@ -9,7 +9,9 @@ import com.picpocket.app.domain.workflow.engine.WorkflowEngine
 import com.picpocket.app.domain.workflow.model.NodeStatus
 import com.picpocket.app.domain.workflow.model.RunResult
 import com.picpocket.app.domain.workflow.model.RunStatus
+import com.picpocket.app.domain.workflow.model.TriggerEvent
 import com.picpocket.app.domain.workflow.model.Workflow
+import com.picpocket.app.domain.workflow.model.folderAccessFix
 import com.picpocket.app.domain.workflow.model.saveTargetName
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -74,13 +76,14 @@ class WorkflowTriggerRegistry @Inject constructor(
                 startedAt,
                 result,
             )
-            publish(workflow, document.id, document.name, result)
+            publish(workflow, event.event, document.id, document.name, result)
         }
     }
 
     /** Emits the outcome for the UI and makes failed/deferred runs visible. */
     private fun publish(
         workflow: Workflow,
+        trigger: TriggerEvent,
         documentId: String,
         documentName: String?,
         result: RunResult,
@@ -108,7 +111,12 @@ class WorkflowTriggerRegistry @Inject constructor(
         when (result.status) {
             RunStatus.DEFERRED -> notifier.notifyDeferred(workflow.name, documentName)
             RunStatus.FAILURE, RunStatus.PARTIAL_FAILURE ->
-                notifier.notifyFailed(workflow.name, documentName, failureReason)
+                notifier.notifyFailed(
+                    workflow.name,
+                    documentName,
+                    failureReason,
+                    workflow.folderAccessFix(result, documentId, documentName, trigger),
+                )
             RunStatus.SUCCESS -> Unit
         }
     }

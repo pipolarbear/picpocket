@@ -3,6 +3,7 @@ package com.picpocket.app.ui.screens.workflows
 import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.picpocket.app.data.model.Document
 import com.picpocket.app.data.model.Tag
 import com.picpocket.app.data.repository.DocumentRepository
 import com.picpocket.app.data.repository.WorkflowRepository
@@ -37,6 +38,10 @@ data class WorkflowEditorUiState(
     val conditionErrors: Map<Int, String> = emptyMap(),
     /** action node id -> reason it is invalid. */
     val nodeErrors: Map<String, String> = emptyMap(),
+    /** A batch run is executing; the Run now button is disabled. */
+    val runningNow: Boolean = false,
+    /** The number of matching documents waiting for the batch confirmation. */
+    val pendingBulkRunCount: Int = 0,
 )
 
 @HiltViewModel
@@ -49,6 +54,9 @@ class WorkflowEditorViewModel @Inject constructor(
 
     private val _uiState = MutableStateFlow(WorkflowEditorUiState())
     val uiState: StateFlow<WorkflowEditorUiState> = _uiState.asStateFlow()
+
+    /** Matching documents waiting for the user to confirm a bulk run. */
+    private var pendingBulkRun: List<Document>? = null
 
     init {
         viewModelScope.launch {
@@ -64,6 +72,8 @@ class WorkflowEditorViewModel @Inject constructor(
     }
 
     fun load(workflowId: Long?) {
+        pendingBulkRun = null
+        _uiState.update { it.copy(pendingBulkRunCount = 0) }
         if (workflowId == null || workflowId == 0L) {
             // Start with no events selected: the user opts in rather than
             // getting a workflow that fires on everything.
@@ -135,16 +145,18 @@ class WorkflowEditorViewModel @Inject constructor(
 
     /** Called after the user picks a SAF folder: keeps the grant and stores its real name. */
     fun onFolderPicked(nodeId: String, uri: Uri) {
-        val persisted = folderAccess.takePersistable(uri)
+        if (!folderAccess.takePersistable(uri)) {
+            // Keep the previous folder: storing a folder we cannot write to
+            // would leave the workflow permanently broken.
+            _uiState.update { it.copy(message = "Couldn't keep access to that folder — pick another") }
+            return
+        }
         val keepRedact = (_uiState.value.workflow.allNodes()
             .firstOrNull { it.id == nodeId }?.params as? ActionParams.SaveToFolder)?.redact ?: false
         setNodeParams(
             nodeId,
             ActionParams.SaveToFolder(uri.toString(), folderAccess.displayName(uri), redact = keepRedact),
         )
-        if (!persisted) {
-            _uiState.update { it.copy(message = "Couldn't keep access to that folder — pick another") }
-        }
     }
 
     /** The current folder name for a stored tree URI (falls back to the stored name at the call site). */
@@ -189,36 +201,139 @@ class WorkflowEditorViewModel @Inject constructor(
         }
     }
 
+    /** Runs the workflow on every document that satisfies its conditions. */
     fun runNow() {
+        if (_uiState.value.runningNow) return
         viewModelScope.launch {
             val workflow = _uiState.value.workflow
-            val document = documentRepository.getAllDocuments().getOrNull()?.firstOrNull()
-            if (document == null) {
+            if (workflow.roots.isEmpty()) {
+                _uiState.update { it.copy(message = "No actions configured") }
+                return@launch
+            }
+            val documents = documentRepository.getAllDocuments().getOrNull().orEmpty()
+            if (documents.isEmpty()) {
                 _uiState.update { it.copy(message = "No documents to run against") }
                 return@launch
             }
-            val startedAt = System.currentTimeMillis()
-            val result = engine.run(workflow, TriggerEvent.MANUAL, document, ignoreTriggerCheck = true)
-            workflowRepository.recordRun(
-                workflow,
-                TriggerEvent.MANUAL,
-                document.id,
-                document.name,
-                startedAt,
-                result,
-            )
-            val text = when (result.status) {
-                RunStatus.SUCCESS -> "Run succeeded"
-                RunStatus.PARTIAL_FAILURE -> "Run partially failed"
-                RunStatus.FAILURE -> "Run failed"
-                RunStatus.DEFERRED ->
-                    if (workflow.id == 0L) {
-                        "Save the workflow to queue it until you're online"
-                    } else {
-                        "Queued — will run when you're back online"
-                    }
+            val matching = documents.filter { engine.matches(workflow, it) }
+            if (matching.isEmpty()) {
+                _uiState.update {
+                    it.copy(message = "No documents match this workflow's conditions")
+                }
+                return@launch
             }
-            _uiState.update { it.copy(message = text) }
+            // A share sheet needs the user; only the newest match can run.
+            val foregroundOnly = workflow.allNodes().any { it.type == ActionType.SEND_TO_APP }
+            val targets = if (foregroundOnly) matching.take(1) else matching
+            val deletes = workflow.allNodes().any { it.type == ActionType.DELETE }
+            if (targets.size > 1 && deletes) {
+                pendingBulkRun = targets
+                _uiState.update { it.copy(pendingBulkRunCount = targets.size) }
+                return@launch
+            }
+            executeRun(workflow, targets, foregroundLimited = foregroundOnly && matching.size > 1)
+        }
+    }
+
+    /** Confirms a bulk run that would also delete the matching documents. */
+    fun confirmBulkRun() {
+        val documents = pendingBulkRun ?: return
+        pendingBulkRun = null
+        viewModelScope.launch {
+            executeRun(_uiState.value.workflow, documents, foregroundLimited = false)
+        }
+    }
+
+    fun cancelBulkRun() {
+        pendingBulkRun = null
+        _uiState.update { it.copy(pendingBulkRunCount = 0) }
+    }
+
+    private suspend fun executeRun(
+        workflow: Workflow,
+        documents: List<Document>,
+        foregroundLimited: Boolean,
+    ) {
+        _uiState.update {
+            it.copy(runningNow = true, pendingBulkRunCount = 0, message = null)
+        }
+        try {
+            var succeeded = 0
+            var failed = 0
+            var deferred = 0
+            for (document in documents) {
+                val startedAt = System.currentTimeMillis()
+                val result = engine.run(
+                    workflow,
+                    TriggerEvent.MANUAL,
+                    document,
+                    ignoreTriggerCheck = true,
+                )
+                workflowRepository.recordRun(
+                    workflow,
+                    TriggerEvent.MANUAL,
+                    document.id,
+                    document.name,
+                    startedAt,
+                    result,
+                )
+                when (result.status) {
+                    RunStatus.SUCCESS -> succeeded++
+                    RunStatus.PARTIAL_FAILURE,
+                    RunStatus.FAILURE,
+                    -> failed++
+                    RunStatus.DEFERRED -> deferred++
+                }
+            }
+            _uiState.update {
+                it.copy(
+                    message = runSummary(
+                        workflow,
+                        documents,
+                        succeeded,
+                        failed,
+                        deferred,
+                        foregroundLimited,
+                    ),
+                )
+            }
+        } finally {
+            _uiState.update { it.copy(runningNow = false) }
+        }
+    }
+
+    private fun runSummary(
+        workflow: Workflow,
+        documents: List<Document>,
+        succeeded: Int,
+        failed: Int,
+        deferred: Int,
+        foregroundLimited: Boolean,
+    ): String {
+        val shareNote = if (foregroundLimited) " (only the newest match: this action opens another app)" else ""
+        if (documents.size == 1) {
+            val name = documents.single().name
+            return when {
+                succeeded == 1 -> "Run succeeded on \"$name\"$shareNote"
+                deferred == 1 ->
+                    if (workflow.id == 0L) {
+                        "Save the workflow to queue \"$name\" until you're online"
+                    } else {
+                        "Queued \"$name\" — will run when you're back online$shareNote"
+                    }
+                else -> "Run failed on \"$name\"$shareNote"
+            }
+        }
+        val parts = buildList {
+            if (succeeded > 0) add("$succeeded succeeded")
+            if (failed > 0) add("$failed failed")
+            if (deferred > 0) add("$deferred deferred")
+        }
+        val base = "Ran on ${documents.size} matching documents: ${parts.joinToString(", ")}$shareNote"
+        return if (deferred > 0 && workflow.id == 0L) {
+            "$base. Save the workflow to queue the deferred ones until you're online"
+        } else {
+            base
         }
     }
 

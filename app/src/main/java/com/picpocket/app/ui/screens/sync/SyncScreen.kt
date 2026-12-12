@@ -1,7 +1,7 @@
 package com.picpocket.app.ui.screens.sync
 
+import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.ui.semantics.contentDescription
@@ -64,6 +64,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import com.picpocket.app.drive.SyncState
 import com.picpocket.app.drive.sync.SyncOutcome
 import com.picpocket.app.drive.sync.SyncProgress
+import com.picpocket.app.ui.components.OpenDocumentTreeAt
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -102,9 +103,14 @@ fun SyncScreen(
     }
 
     val folderPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocumentTree(),
+        contract = OpenDocumentTreeAt(),
     ) { uri ->
         viewModel.handleFolderPickerResult(uri)
+    }
+    val launchFolderPicker = {
+        folderPickerLauncher.launch(
+            state.folderUri.takeIf { it.isNotBlank() }?.let(Uri::parse),
+        )
     }
 
     Scaffold(
@@ -159,7 +165,7 @@ fun SyncScreen(
                             )
                             Spacer(Modifier.height(16.dp))
                             OutlinedButton(
-                                onClick = { folderPickerLauncher.launch(null) },
+                                onClick = launchFolderPicker,
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
                                 Icon(Icons.Default.Cloud, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -418,7 +424,7 @@ fun SyncScreen(
                 confirmButton = {
                     TextButton(onClick = {
                         viewModel.dismissAction()
-                        folderPickerLauncher.launch(null)
+                        launchFolderPicker()
                     }) {
                         Text("Try Again")
                     }
@@ -519,7 +525,7 @@ fun SyncScreen(
                     OutlinedButton(
                         onClick = {
                             showSetupChoice = false
-                            folderPickerLauncher.launch(null)
+                            launchFolderPicker()
                         },
                         modifier = Modifier.fillMaxWidth(),
                     ) { Text("Configure manually") }

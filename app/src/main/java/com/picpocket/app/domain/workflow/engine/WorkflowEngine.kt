@@ -65,16 +65,7 @@ class WorkflowEngine @Inject constructor(
     ): RunResult {
         if (!ignoreTriggerCheck && event !in workflow.triggers) return RunResult(RunStatus.SUCCESS, emptyList())
         repository.markDocumentAccessed(document.id)
-        val ctx = WorkflowContext(
-            document = document,
-            app = app,
-            repository = repository,
-            pdfGenerator = pdfGenerator,
-            cipher = cipher,
-            foreground = foreground,
-            folderAccess = folderAccess,
-            pageSize = resolvePageSize(document),
-        )
+        val ctx = contextFor(document)
         if (checkConditions && !conditionsHold(workflow, ctx)) return RunResult(RunStatus.SUCCESS, emptyList())
 
         // Nothing runs while the device is offline: the whole run is queued so a
@@ -128,6 +119,21 @@ class WorkflowEngine @Inject constructor(
         return RunResult(overallStatus(results), results.toList())
     }
 
+    /** True when [document] satisfies every condition on [workflow]. */
+    suspend fun matches(workflow: Workflow, document: Document): Boolean =
+        conditionsHold(workflow, contextFor(document))
+
+    private fun contextFor(document: Document): WorkflowContext = WorkflowContext(
+        document = document,
+        app = app,
+        repository = repository,
+        pdfGenerator = pdfGenerator,
+        cipher = cipher,
+        foreground = foreground,
+        folderAccess = folderAccess,
+        pageSize = resolvePageSize(document),
+    )
+
     /** Runs a non-delete node and recurses into its children (deletes are collected). */
     private suspend fun runNode(
         node: ActionNode,
@@ -171,7 +177,14 @@ class WorkflowEngine @Inject constructor(
                 is ActionResult.Success ->
                     NodeResult(node.id, node.type, NodeStatus.SUCCESS, null, duration, outcome.note)
                 ActionResult.Skip -> NodeResult(node.id, node.type, NodeStatus.SKIPPED, null, duration)
-                is ActionResult.Failure -> NodeResult(node.id, node.type, NodeStatus.FAILED, outcome.reason, duration)
+                is ActionResult.Failure -> NodeResult(
+                    nodeId = node.id,
+                    type = node.type,
+                    status = NodeStatus.FAILED,
+                    reason = outcome.reason,
+                    durationMs = duration,
+                    failureCode = outcome.code,
+                )
             },
         )
         return outcome

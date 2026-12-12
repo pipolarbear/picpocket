@@ -17,7 +17,9 @@ import com.picpocket.app.domain.workflow.model.ActionNode
 import com.picpocket.app.domain.workflow.model.NodeStatus
 import com.picpocket.app.domain.workflow.model.RunResult
 import com.picpocket.app.domain.workflow.model.RunStatus
+import com.picpocket.app.domain.workflow.model.TriggerEvent
 import com.picpocket.app.domain.workflow.model.Workflow
+import com.picpocket.app.domain.workflow.model.folderAccessFix
 import com.picpocket.app.domain.workflow.model.saveTargetName
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.delay
@@ -123,12 +125,13 @@ class DeferredRunProcessor @Inject constructor(
             startedAt,
             result,
         )
-        publish(workflow, document.id, document.name, result)
+        publish(workflow, run.trigger, document.id, document.name, result)
         return Outcome.CLEARED
     }
 
     private fun publish(
         workflow: Workflow,
+        trigger: TriggerEvent,
         documentId: String,
         documentName: String?,
         result: RunResult,
@@ -152,7 +155,12 @@ class DeferredRunProcessor @Inject constructor(
         )
         when (result.status) {
             RunStatus.FAILURE, RunStatus.PARTIAL_FAILURE ->
-                notifier.notifyFailed(workflow.name, documentName, failureReason)
+                notifier.notifyFailed(
+                    workflow.name,
+                    documentName,
+                    failureReason,
+                    workflow.folderAccessFix(result, documentId, documentName, trigger),
+                )
             RunStatus.DEFERRED, RunStatus.SUCCESS -> Unit
         }
     }

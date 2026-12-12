@@ -16,6 +16,7 @@ import com.picpocket.app.domain.workflow.crypto.ArtifactCipher
 import com.picpocket.app.domain.workflow.engine.WorkflowContext
 import com.picpocket.app.domain.workflow.model.ActionParams
 import com.picpocket.app.domain.workflow.model.ActionResult
+import com.picpocket.app.domain.workflow.model.FailureCode
 import kotlinx.coroutines.test.runTest
 import java.io.ByteArrayInputStream
 import java.io.IOException
@@ -64,6 +65,16 @@ class SaveToFolderActionTest {
             "save-to-folder: folder access was revoked; pick it again",
             (result as ActionResult.Failure).reason,
         )
+        assertEquals(FailureCode.FOLDER_ACCESS_REVOKED, (result as ActionResult.Failure).code)
+    }
+
+    @Test
+    fun `a provider security error is classified as revoked access`() = runTest {
+        folderAccess.persist(treeUri)
+        folderWriter.writeResult = Result.failure(SecurityException("Permission denied"))
+        val result = run(treeUri)
+        assertTrue(result is ActionResult.Failure)
+        assertEquals(FailureCode.FOLDER_ACCESS_REVOKED, (result as ActionResult.Failure).code)
     }
 
     @Test
