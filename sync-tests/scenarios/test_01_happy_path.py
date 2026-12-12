@@ -21,7 +21,13 @@ class TestHappyPath:
         emu_a.import_pdf("test-3page.pdf")
         assert emu_a.wait_for_local_doc("test-3page"), "test-3page import did not finish"
 
-        sync_with_false_mutex_retry(emu_a, watcher_a)
+        # Wait for the server's acknowledgment of the registry write, not just
+        # the app's sync completion: the Nextcloud client flushes the WebDAV
+        # PUT after the app's provider-side verification.
+        since = time.time()
+        with oracle.watch_write("/PicPocketTest/devices.json", since=since) as registry_write:
+            sync_with_false_mutex_retry(emu_a, watcher_a)
+            registry_write.wait(timeout=60.0)
 
         emu_a._go_home(timeout=10.0)
         # Store is the ground truth; the home UI can lag a recomposition.

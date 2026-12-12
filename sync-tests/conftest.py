@@ -705,6 +705,22 @@ def _ensure_local_folder(device: AdbDevice):
     logger.info("Local PicPocketTest dir ensured on %s", device.serial)
 
 
+def _grant_app_permissions(device: AdbDevice):
+    """Grant runtime permissions so a reset/reinstall cannot leave a system
+    permission dialog covering the app during a test."""
+    if not device.is_installed():
+        return
+    for permission in (
+        "android.permission.POST_NOTIFICATIONS",
+        "android.permission.CAMERA",
+        "android.permission.READ_MEDIA_IMAGES",
+    ):
+        device.shell(
+            f"pm grant {APP_PACKAGE} {permission} 2>/dev/null || true",
+            timeout=10,
+        )
+
+
 def _ensure_apk(device: AdbDevice):
     if not Path(APK_PATH).exists():
         logger.info("APK missing, building with gradle...")
@@ -730,9 +746,11 @@ def _ensure_apk(device: AdbDevice):
         and device.is_installed()
     ):
         logger.info("APK unchanged on %s — skipping reinstall", device.serial)
+        _grant_app_permissions(device)
         return
     device.install_apk(APK_PATH)
     _mark_apk_installed(device)
+    _grant_app_permissions(device)
     logger.info("APK installed on %s", device.serial)
 
 

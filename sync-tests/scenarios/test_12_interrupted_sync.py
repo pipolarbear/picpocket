@@ -3,7 +3,7 @@ import time
 
 import pytest
 
-from devices.pdf_utils import generate_image_and_push
+from devices.pdf_utils import generate_and_push, generate_image_and_push
 from devices.tracing import APP_PACKAGE, sync_with_false_mutex_retry
 from scenarios._integrity import assert_drive_verified
 
@@ -35,9 +35,13 @@ class TestInterruptedSync:
         # Wait for all 100 pages, not just the document record: the importer
         # writes pages one at a time, and a force-stop is only meant to
         # interrupt the upload below, not the still-running import.
-        assert emu_a.wait_for_local_doc(
+        doc_id = emu_a.wait_for_local_doc(
             "test-interrupt", timeout=180.0, expected_pages=100,
-        ), "test-interrupt import did not finish (100 pages)"
+        )
+        assert doc_id, "test-interrupt import did not finish (100 pages)"
+        assert emu_a.wait_for_local_pages(doc_id, timeout=60.0), (
+            "test-interrupt import left a missing or empty local page"
+        )
 
         # Start the upload, then kill the app while pages are still
         # streaming. Mid-upload = App is syncing and Drive has the doc
@@ -104,7 +108,30 @@ class TestInterruptedSync:
                 emu_a.trigger_sync()
                 sync_with_false_mutex_retry(emu_a, watcher_a, timeout=600.0)
 
-        assert_drive_verified(oracle, drive_finality=True, drive_timeout=180)
+        def dump_integrity_failure(folder, child):
+            meta = emu_a.read_device_metadata(doc_id)
+            page_names = [
+                page.get("filename")
+                for page in (meta or {}).get("pages") or []
+                if page.get("filename")
+            ]
+            local_sizes = emu_a.local_page_sizes(doc_id)
+            remote_sizes = oracle.list_folder_with_lengths(f"/PicPocketTest/{folder}")
+            logger.error(
+                "Integrity failure %s/%s; local pages=%s; local sizes=%s; remote sizes=%s",
+                folder,
+                child,
+                len(page_names),
+                {name: local_sizes.get(name) for name in page_names},
+                remote_sizes,
+            )
+
+        assert_drive_verified(
+            oracle,
+            drive_finality=True,
+            drive_timeout=180,
+            on_file_fail=dump_integrity_failure,
+        )
 
         emu_a._go_home(timeout=10.0)
         # Robust local recovery check: read the device's own metadata (the doc
@@ -122,10 +149,14 @@ class TestInterruptedSync:
         )
         page_filenames = [p.get("filename") for p in pages if p.get("filename")]
         assert page_filenames, f"Local metadata for {doc_prefix} lists no page files"
-        for filename in page_filenames[:3]:
-            assert emu_a.page_file_exists(doc_prefix, filename, timeout=30.0), (
-                f"Page file {filename} missing locally after recovery"
-            )
+        local_sizes = emu_a.local_page_sizes(doc_prefix)
+        missing = [
+            filename for filename in page_filenames
+            if local_sizes.get(filename, 0) <= 0
+        ]
+        assert not missing, (
+            f"Page files missing or empty locally after recovery: {missing}"
+        )
         logger.info("Local recovery verified: %d pages on device for %s", len(page_filenames), doc_prefix)
         # Server-side verification (already done by assert_drive_verified)
         server_files = oracle.list_folder_with_lengths(f"/PicPocketTest/{doc_prefix}")
@@ -133,3 +164,32 @@ class TestInterruptedSync:
         assert all(v > 0 for v in server_files.values()), (
             f"Zero-byte residue on server after interrupted sync: {server_files}"
         )
+
+    def test_zero_byte_remote_page_is_repaired(self, emu_a, watcher_a, oracle):
+        """A deterministic version of the interrupted-upload residue case.
+
+        Pre-create the remote doc folder with a 0-byte page, then run the
+        normal first upload. The app must overwrite/repair the page and only
+        commit metadata after the folder verifies.
+        """
+        generate_and_push(emu_a.adb, "test-zero-page", pages=1)
+        emu_a.open_app()
+        emu_a.import_pdf("test-zero-page.pdf")
+        doc_id = emu_a.wait_for_local_doc("test-zero-page")
+        assert doc_id, "test-zero-page import did not finish"
+        assert emu_a.wait_for_local_pages(doc_id, timeout=60.0), (
+            "test-zero-page import left a missing or empty local page"
+        )
+        meta = emu_a.read_device_metadata(doc_id)
+        pages = (meta or {}).get("pages") or []
+        assert pages, f"test-zero-page metadata has no pages: {meta}"
+        page_name = pages[0]["filename"]
+        oracle.write_file(f"{doc_id}/{page_name}", b"", mime_type="image/jpeg")
+
+        sync_with_false_mutex_retry(emu_a, watcher_a)
+
+        files = oracle.list_folder_with_lengths(f"/PicPocketTest/{doc_id}")
+        assert files.get(page_name, 0) > 0, (
+            f"0-byte remote page was not repaired: {files}"
+        )
+        assert_drive_verified(oracle, drive_finality=True)
